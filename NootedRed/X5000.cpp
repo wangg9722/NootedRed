@@ -475,7 +475,12 @@ void X5000::wrapSetupAndInitializeHWCapabilities(void* const self)
 
     singleton().supportedDisplayCountField(self) = 4;
     singleton().hasUVD0Field(self)               = false;
-    singleton().hasVCEField(self)                = false;
+    // 实验开关：-NRedVCEOn 打开老 VCE 能力位（默认关）。动机：AirPlay 无线镜像要的是
+    // 「低延迟 H.264 硬编」，AppleGVA 报 AVFQTXENC_CreateInstance -12915 unsupported usage 20
+    // 后回退 AppleH264SW，怀疑该用法挂在被关掉的 VCE 能力位上。
+    const bool vceOn = checkKernelArgument("-NRedVCEOn");
+    singleton().hasVCEField(self)                = vceOn;
+    NRed::singleton().setProp32("NRedVCEEnabled", vceOn ? 1 : 0);
     // VCN 能力门：setupAndInitializeHWCapabilities 在 allocateHWEngines 之前运行（14/15 顺序一致），
     // 这里只反映「引擎是否已真正落地」＋ 版本封顶，绝不提前暴露 VCN0：空槽位会让 VideoToolbox
     // 以为媒体能力可用，登录期一提交就是 VCN0Dec 超时 + GPU reset（UI 卡死）。
