@@ -62,3 +62,21 @@ VTEncoderXPCService: (AppleGVA) GVA encoder error: AVFQTXENC_CreateInstance fail
 - 环境变量：`VT_PIXFMT=420v|420f|444v|BGRA`，`VT_LL=1` 打开低延迟规格
 
 `/tmp/vtprobe.c`：列出编码器清单与 `IsHardwareAccelerated`，以及 `VTIsHardwareDecodeSupported`。
+
+## 6. 实验结论：`-NRedVCEOn`（hasVCE=true）不可行
+
+0.9.8 实验版打开 `-NRedVCEOn` 后（ioreg 确认 `NRedVCEEnabled=1`）复测：
+
+| 配置 | create | 说明 |
+|---|---|---|
+| `auto` + `EnableLowLatencyRateControl` | **-12903** | 仍旧建不起来 |
+| `h264.gva` + 低延迟规格 | **-12902** | 同上 |
+| `auto` 普通实时（对照） | 0，`usingHW=1`，189 fps | 普通硬编照旧可用 |
+
+结论：低延迟用法并不挂在 `hasVCE` 这个能力位上，该假设作废。而且这个开关本身不稳定——首次带开关开机出现过一次启动卡死（强制断电后重开才起来），所以：
+
+- **禁止在正常配置里启用 `-NRedVCEOn`**；
+- 实验分支 `nred/vce-probe` 不合并、不推送，仅本地留档；
+- work1 的 ESP 已回滚：移除 `-NRedVCEOn`、kext 恢复为实验前备份（`d0771e7b`）。
+
+后续若要继续追，只能从 AppleGVA 的 usage 表本身入手（弄清 `-12915 unsupported usage 20` 对应的是哪一项能力声明，驱动侧要补的是那个字段而不是 VCE 位），投入产出比很差，建议先接受"无线镜像走软编"这个现状。
