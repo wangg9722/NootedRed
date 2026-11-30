@@ -75,3 +75,14 @@ panic 原文：`userspace watchdog timeout: no successful checkins from WindowSe
 - 若加 `-NRedNoVCNEngine`：不再有 VCN0Dec 提交 → 不再有该根因的复位；代价是本机所有视频解码走 CPU（Renoir 无 Intel QSV，1080p 软解约占 15–30% CPU）。
 - 249（26.7.3）同样是 VCN 默认暴露；若第 1/2 项未落地，它也会踩到同类挂死，只是 26 上有 X6000 那套补丁、概率更低。
 - 本次没有证据指向显存 v2 分支或 `-NRedVCEOn` 实验；VCE 那条线已判负，不复用。
+
+## 7. 已落地的取证手段（本轮）
+
+`tools/nred-forensics/`：root LaunchDaemon，监听 `/Library/Logs/DiagnosticReports` 新出现的
+`*.spin` / `*.gpuRestart` / `*.panic`，在重启前的 1~2 分钟窗口里抓
+WindowServer 与每个 `VTDecoderXPCService` 的调用栈、完整 ioreg（含全部 `NRed*` 属性）、
+进程表、触发前 8 分钟内核日志与 VCN 日志，落到 `/var/log/nred-forensics/<ts>/`（保留 10 份）。
+
+这样下次挂死拿到的是「活体现场」而不是只有 GPU 死后转储，才能判断：
+解码提交是否根本没有进入引擎、WindowServer 是阻塞在 Metal 等待还是被别的锁拖住、
+以及复位前 VCN 会话的进程/属性组合。
