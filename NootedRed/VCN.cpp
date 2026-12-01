@@ -10,6 +10,7 @@
 #include <VCNCapabilities.hpp>
 #include <VCNKernelData.hpp>
 #include <VCNKernelProfiles.hpp>
+#include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 
@@ -27,6 +28,10 @@ namespace
     mach_vm_address_t       clientStart5000{0}, clientStop5000{0}, clientStart6000{0}, clientStop6000{0};
     mach_vm_address_t       copy5000{0}, copy6000{0}, sml5000{0}, sml6000{0}, initHardwareOriginal{0};
     mach_vm_address_t       signalOriginal{0};
+    mach_vm_address_t       waitStampOriginal{0};
+    bool                    stormGuard{true};
+    UInt32                  stampTimeouts{0}, stormEngages{0}, stormSkipped{0};
+    UInt64                  stormUntil{0};
     void                    (*notifyAccess)(void*){nullptr};
     OSMetaClass*            engineClass{nullptr};
     OSMetaClass*            sharedClass{nullptr};
@@ -187,6 +192,58 @@ namespace
         return result;
     }
 
+
+    // ---- VCN 复位风暴收敛 ----
+    // 实测因果（docs/freeze-2026-12-01-sticky-wedge.md）：
+    //   waitForHwStamp 超时 → 事件机判定 FenceNotRetired → FullAsicReset；
+    //   复位后驱动不清理 pending 印章，下一次提交继续超时，于是形成 6~7 秒一次的复位风暴，
+    //   直到解码会话被销毁才停。风暴期间 WindowServer 主线程阻塞在 Metal 提交流上。
+    // 处置：同一 channel 连续 2 次超时后进入隔离，此后的印章等待直接返回成功，
+    //       事件机不再判定 FenceNotRetired，把"整芯片复位"降级为"本帧丢帧"。
+    // 隔离窗口 120s → 300s → 永久（到重启），避免反复试探又把整机拖死。
+    // 回退：-NRedNoVCNStormGuard
+    UInt32 stormGuardWait(void* self, UInt32 stamp)
+    {
+        using Wait    = UInt32 (*)(void*, UInt32);
+        auto original = reinterpret_cast<Wait>(waitStampOriginal);
+        if (!stormGuard || !original) { return original ? original(self, stamp) : 0; }
+
+        const auto now = mach_absolute_time();
+        if (stormUntil != 0 && now < stormUntil) {
+            if (__atomic_fetch_add(&stormSkipped, 1U, __ATOMIC_RELAXED) < 4) {
+                SYSLOG("VCN", "storm guard: stamp %u wait skipped", stamp);
+            }
+            return 0;
+        }
+        if (stormUntil != 0) {
+            stormUntil = 0;
+            __atomic_store_n(&stampTimeouts, 0, __ATOMIC_RELEASE);
+        }
+
+        const auto result = original(self, stamp);
+        if (result == 0) {
+            __atomic_store_n(&stampTimeouts, 0, __ATOMIC_RELEASE);
+            return result;
+        }
+        if (__atomic_fetch_add(&stampTimeouts, 1U, __ATOMIC_ACQ_REL) + 1 < 2) { return result; }
+
+        const auto engage = __atomic_fetch_add(&stormEngages, 1U, __ATOMIC_ACQ_REL) + 1;
+        UInt64     window = engage == 1 ? 120ULL : engage == 2 ? 300ULL : 0ULL;
+        if (window) {
+            UInt64 span{0};
+            nanoseconds_to_absolutetime(window * 1000000000ULL, &span);
+            stormUntil = now + span;
+        }
+        else {
+            stormUntil = ~0ULL;
+        }
+        __atomic_store_n(&stampTimeouts, 0, __ATOMIC_RELEASE);
+        NRed::singleton().setProp32("NRedVCNStormGuard", 1);
+        NRed::singleton().setProp32("NRedVCNStormEngages", engage);
+        SYSLOG("VCN", "storm guard engaged #%u (window=%llus) last ret=0x%X", engage, window, result);
+        return result;
+    }
+
     bool install(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
     {
         if (size < 6 || slide > ~mach_vm_address_t{0} - size) { return false; }
@@ -234,6 +291,11 @@ namespace
             memcpy(reinterpret_cast<void*>(addresses[i]), replacement, sizeof(replacement));
         }
         MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
+        // 印章等待缺失时只跳过守卫，不让既有补丁整体失败。
+        const bool haveStamp =
+            resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel14waitForHwStampEj", waitStampOriginal, slide,
+                    size);
+        if (!haveStamp) { NRed::singleton().setProp32("NRedVCNStormGuardMissing", 1); }
         KernelPatcher::RouteRequest routes[] = {
             {"__ZN26AMDRadeonX6000_AMDHardware22signalGPUWorkSubmittedEv", signalWork, signalOriginal},
             {"__ZN39AMDRadeonX6000_AMDAccelSharedUserClient5startEP9IOService", clientStart, clientStart6000},
@@ -241,8 +303,10 @@ namespace
             {"__ZN29AMDRadeonX6000_AMDAccelShared11SurfaceCopyEPjyP12IOAccelEvent", surfaceCopy, copy6000},
             {"__ZN30AMDRadeonX6000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel", initHardware,
              initHardwareOriginal},
+            {"__ZN27AMDRadeonX6000_AMDHWChannel14waitForHwStampEj", stormGuardWait, waitStampOriginal},
         };
-        if (!patcher.routeMultiple(id, routes, arrsize(routes), slide, size)) {
+        const auto routeCount = haveStamp ? arrsize(routes) : arrsize(routes) - 1;
+        if (!patcher.routeMultiple(id, routes, routeCount, slide, size)) {
             patcher.clearError();
             if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
                 for (size_t i = 0; i < patchCount; ++i) {
@@ -261,6 +325,8 @@ void VCN::init()
 {
     // -NRedNoVCNEngine：仅关闭本地 VCN 引擎分配（保留用户态补丁），用于在旧系统上二分定位挂死来源。
     requested = checkKernelArgument("-NRedVideoFix") && !checkKernelArgument("-NRedNoVCNEngine");
+    // -NRedNoVCNStormGuard：关闭印章超时收敛（风暴会照旧每 6~7 秒一次全芯片复位）。
+    stormGuard = !checkKernelArgument("-NRedNoVCNStormGuard");
     if (checkKernelArgument("-NRedVideoFix") && !requested) { NRed::singleton().setProp32("NRedVCNEngineDisabled", 1); }
     if (requested) { lilu.onKextLoadForce(&x6000); }
 }
