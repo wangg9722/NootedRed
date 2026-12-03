@@ -20,6 +20,10 @@ namespace
     static const char*      path = "/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000";
     KernelPatcher::KextInfo x6000{"com.apple.kext.AMDRadeonX6000",  &path, 1, {true}, {},
                                   KernelPatcher::KextInfo::Unloaded};
+    // 事件机的印章等待与复位判定在这里，是 X5000/X6000 两条路径共用的收敛点。
+    static const char*      accelPath = "/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2";
+    KernelPatcher::KextInfo accelFam{"com.apple.iokit.IOAcceleratorFamily2", &accelPath, 1, {true}, {},
+                                     KernelPatcher::KextInfo::Unloaded};
     bool                    requested{false}, has5000{false}, has6000{false}, hooks{false}, engineAllocated{false};
     bool                    loadAttempted{false}, loadCompleted{false};
     mach_vm_address_t       acceleratorStartOriginal{0};
@@ -29,6 +33,8 @@ namespace
     mach_vm_address_t       copy5000{0}, copy6000{0}, sml5000{0}, sml6000{0}, initHardwareOriginal{0};
     mach_vm_address_t       signalOriginal{0};
     mach_vm_address_t       waitStampOriginal{0};
+    mach_vm_address_t       eventStampOriginal{0};
+    bool                    eventStampHooked{false};
     bool                    stormGuard{true};
     UInt32                  stampTimeouts{0}, stormEngages{0}, stormSkipped{0};
     UInt64                  stormUntil{0};
@@ -202,6 +208,59 @@ namespace
     //       事件机不再判定 FenceNotRetired，把"整芯片复位"降级为"本帧丢帧"。
     // 隔离窗口 120s → 300s → 永久（到重启），避免反复试探又把整机拖死。
     // 回退：-NRedNoVCNStormGuard
+
+    // 事件机层守卫：IOAccelEventMachine2::waitForStamp 是所有通道的实际等待点，
+    // 超时后会 signalHardwareError → restart_channel → FullAsicReset。
+    // 同一 (通道, 印章) 连续两次超时即说明栅栏已不可达，从此对该组合直接返回成功，
+    // 不触发复位。按 (通道,印章) 组合自适应，不写死通道号。
+    struct StampTrack
+    {
+        SInt32 ch{SInt32(-1)};
+        UInt32 stamp{0};
+        UInt32 count{0};
+    };
+    StampTrack stampTracks[8]{};
+
+    SInt32 eventWaitStamp(void* self, SInt32 ch, UInt32 stamp, UInt32* gpuStamp)
+    {
+        using Wait    = SInt32 (*)(void*, SInt32, UInt32, UInt32*);
+        auto original = reinterpret_cast<Wait>(eventStampOriginal);
+        if (!original) { return 0; }
+
+        const auto result = original(self, ch, stamp, gpuStamp);
+        if (result == 0) {
+            for (auto& t : stampTracks) {
+                if (t.ch == ch && t.stamp == stamp) { t.count = 0; }
+            }
+            return result;
+        }
+        if (!stormGuard) { return result; }
+
+        StampTrack* slot{nullptr};
+        for (auto& t : stampTracks) {
+            if (t.ch == ch && t.stamp == stamp) { slot = &t; break; }
+        }
+        if (!slot) {
+            for (auto& t : stampTracks) {
+                if (t.count == 0) { slot = &t; break; }
+            }
+            if (!slot) { slot = &stampTracks[0]; }
+            slot->ch    = ch;
+            slot->stamp = stamp;
+            slot->count = 0;
+        }
+        if (++slot->count < 2) { return result; }
+
+        const auto skipped = __atomic_fetch_add(&stormSkipped, 1U, __ATOMIC_RELAXED);
+        if (skipped < 8) {
+            SYSLOG("VCN", "storm guard: channel %d stamp %u fence unreachable, wait bypassed (%u)",
+                   static_cast<int>(ch), stamp, skipped + 1);
+        }
+        NRed::singleton().setProp32("NRedVCNStormGuard", 1);
+        __atomic_store_n(&stormEngages, skipped + 1, __ATOMIC_RELEASE);
+        return 0;
+    }
+
     UInt32 stormGuardWait(void* self, UInt32 stamp)
     {
         using Wait    = UInt32 (*)(void*, UInt32);
@@ -328,7 +387,10 @@ void VCN::init()
     // -NRedNoVCNStormGuard：关闭印章超时收敛（风暴会照旧每 6~7 秒一次全芯片复位）。
     stormGuard = !checkKernelArgument("-NRedNoVCNStormGuard");
     if (checkKernelArgument("-NRedVideoFix") && !requested) { NRed::singleton().setProp32("NRedVCNEngineDisabled", 1); }
-    if (requested) { lilu.onKextLoadForce(&x6000); }
+    if (requested) {
+        lilu.onKextLoadForce(&x6000);
+        lilu.onKextLoadForce(&accelFam);
+    }
 }
 bool VCN::ready()
 {
@@ -351,6 +413,20 @@ void* VCN::allocateEngine()
 void VCN::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
 {
     if (!supported()) { return; }
+
+    if (id == accelFam.loadIndex) {
+        if (resolve(patcher, id, "__ZN19IOAccelEventMachine213waitForStampEijPj", eventStampOriginal, slide,
+                    size)) {
+            KernelPatcher::RouteRequest route{"__ZN19IOAccelEventMachine213waitForStampEijPj", eventWaitStamp,
+                                              eventStampOriginal};
+            eventStampHooked = patcher.routeMultiple(id, &route, 1, slide, size);
+            patcher.clearError();
+        }
+        NRed::singleton().setProp32("NRedVCNEventStampHooked", eventStampHooked);
+        SYSLOG("VCN", "event machine stamp hook=%u", eventStampHooked);
+        return;
+    }
+
     const auto old = id == kextRadeonX5000.loadIndex;
     if (!old && id != x6000.loadIndex) { return; }
     if (!verifyKernelABI(patcher, id, slide, size, old)) {
@@ -374,6 +450,30 @@ void VCN::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide
         ok           &= resolve(patcher, id, name, target, slide, size);
     }
     if (old) {
+        // 14.x 的 VCN 通道走 X5000 自己的信道实现；先探明哪些符号存在，供后续按真实名字挂钩。
+        static constexpr const char* probes[] = {
+            "__ZN27AMDRadeonX5000_AMDHWChannel14waitForHwStampEj",
+            "__ZN27AMDRadeonX5000_AMDHWChannel11waitForIdleEj",
+            "__ZN27AMDRadeonX5000_AMDHWChannel16timestampUpdatedEv",
+            "__ZN27AMDRadeonX5000_AMDHWChannel5resetEv",
+            "__ZN28AMDRadeonX5000_IAMDHWChannel14waitForHwStampEj",
+            "__ZN30AMDRadeonX5000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel",
+            "__ZN30AMDRadeonX5000_AMDVCN2HWEngine6isIdleEv",
+            "__ZN26AMDRadeonX5000_AMDHardware22signalGPUWorkSubmittedEv",
+            "__ZN41AMDRadeonX5000_AMDAccelChannel14waitForHwStampEj",
+            "__ZN41AMDRadeonX5000_AMDAccelChannel11waitForIdleEj",
+        };
+        UInt32 probeMask{0};
+        for (size_t i = 0; i < arrsize(probes); ++i) {
+            mach_vm_address_t addr{0};
+            addr = patcher.solveSymbol(id, probes[i], slide, size, true);
+            if (addr) {
+                probeMask |= (1U << i);
+                SYSLOG("VCN", "probe found: %s", probes[i]);
+            }
+            patcher.clearError();
+        }
+        NRed::singleton().setProp32("NRedVCNProbeMask", probeMask);
         ok &= resolve(patcher, id, "__ZN39AMDRadeonX5000_AMDAccelSharedUserClient5startEP9IOService", clientStart5000,
                       slide, size);
         ok &= resolve(patcher, id, "__ZN39AMDRadeonX5000_AMDAccelSharedUserClient4stopEP9IOService", clientStop5000,
