@@ -125,3 +125,51 @@ C 依赖与 A 相同的运行期符号探测能力。三者都不改变 VCN 的�
 - 11-30 文档（`freeze-2026-11-30-vcn0dec-recurrence.md`）：确认 VCN 在 14.x 无条件暴露、
   功能性补丁全打在 X6000 符号上（对本机 X5000 路径无效）。
 - 本文：补齐缺的一环——**复位之后为什么不收敛**。并把"固件重载是触发条件"这一假设证伪。
+
+---
+
+## 十二、2026-12-03 补记：一次被误读的“守卫零触发”
+
+12-03 15:41 再次发生同形态复位风暴（14 次 `is hung`、两份 WindowServer watchdog spin、15:44 强制重启）。
+
+事后复盘发现一个关键事实：**那次卡死的开机根本没有加载带守卫的 kext。**
+
+卡死现场 `/var/log/nred-forensics/20261203-154253/kextstat.txt` 记录为：
+
+```
+org.ChefKiss.NootedRed (0.9.7) D6C7D27D-D555-3A69-9AD0-854030D8E869
+```
+
+版本对照：
+
+| 构建 | UUID | 部署位置 |
+|---|---|---|
+| pre-stormguard（11-29 音频 A/B 版） | `D6C7D27D-D555-3A69-9AD0-854030D8E869` | 卡死那次开机实际加载 |
+| v1（X6000 `waitForHwStamp` 守卫） | `E04DED19-C560-3D37-AA71-68A6BE2AD25A` | 12-02 写入 ESP，12-03 15:44 重启才首次加载 |
+| v2（事件机层守卫 + 符号探测） | `39595825-A310-32F3-B1C0-AD494ADE255C` | 12-03 16:05 写入 ESP，待下次重启 |
+
+时间线：12-02 凌晨开机（载入 D6C7D27D）→ 12-02 白天把 v1 写进 ESP 但未重启 → 12-03 15:41 卡死 → 15:44 重启（首次载入 v1）。
+
+因此“风暴期间没有 `storm guard` 日志、ioreg 也没有 `NRedVCNStormGuard`，故 X6000 钩点无效”这一推论**前提不成立**：守卫从未进入内存，零触发是必然结果，不具备证伪力。
+
+### 仍然成立的判据
+
+内核日志中真实超时信息由两条来源打印，与 X6000 无关：
+
+```
+IOAcceleratorFamily2 :: IOAccelEventMachine2::waitForStamp(int32_t, stamp_t, stamp_t *)
+AMDRadeonX5000 ... Timestamp 0x51d5 on channel 12 VCN0Dec is not expired; stamp 0x51d3 -> 0x51d3;
+                    HW stamps: read 0x51d3, sent 0x51d8; wait time 6004ms, ret 0xe00002e9
+```
+
+⇒ 14.8.9 上 VCN 通道的等待/超时判定发生在 X5000 侧与事件机层，X6000 的 `AMDHWChannel::waitForHwStamp` 大概率不在调用链上。这是“很可能”，不是“已证伪”。
+
+### 本轮处置
+
+v2 不删除 X6000 钩子，而是在 `com.apple.iokit.IOAcceleratorFamily2` 的 `IOAccelEventMachine2::waitForStamp` 上再加一层，两钩并存、任一生效即可收敛。判据改为按 (通道, 印章) 组合自适应：同一组合连续两次超时即旁路等待、不再 `signalHardwareError`，不写死通道号。同时探测 X5000 信道符号（`NRedVCNProbeMask`），为下一轮精确挂钩做准备。
+
+### 教训
+
+1. 判断“补丁无效”之前，必须先确认**该 boot 实际加载的是哪个构建**（`kextstat` UUID），不能凭“已部署到 ESP”推断“已加载”。
+2. ESP 写入不等于生效；未重启期间的所有现场都属于旧版本，不能用于评价新代码。
+3. 现场固化脚本必须保留 `kextstat.txt`（本次正是靠它纠正了结论）。
