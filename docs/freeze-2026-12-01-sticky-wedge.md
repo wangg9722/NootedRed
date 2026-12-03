@@ -173,3 +173,32 @@ v2 不删除 X6000 钩子，而是在 `com.apple.iokit.IOAcceleratorFamily2` 的
 1. 判断“补丁无效”之前，必须先确认**该 boot 实际加载的是哪个构建**（`kextstat` UUID），不能凭“已部署到 ESP”推断“已加载”。
 2. ESP 写入不等于生效；未重启期间的所有现场都属于旧版本，不能用于评价新代码。
 3. 现场固化脚本必须保留 `kextstat.txt`（本次正是靠它纠正了结论）。
+
+---
+
+## 十三、2026-12-03 21:00 补记：v2 实测结果——新钩子根本没装上
+
+v2 上线后登录阶段即卡死（20:51 开机，20:53:41 首次超时，20:57:20 watchdog panic）。取证结论：
+
+| 项 | 实测值 | 含义 |
+|---|---|---|
+| `NRedVCNEventStampHooked` | **0** | 猜测的 `IOAccelEventMachine2::waitForStamp` 符号解析失败，钩子未安装 |
+| `NRedVCNProbeMask` | **15** | X5000 `AMDHWChannel` 的 `waitForHwStamp`/`waitForIdle`/`timestampUpdated`/`reset` 四个符号全部存在 |
+| `storm guard` 日志 | 0 次 | X6000 钩子仍未触发 |
+| gpuRestart | `Restart Channel: 12 VCN0Dec`，CompletedTS=0x7 / SubmittedTS=0x9 | 同一通道、同一形态；首个 pending CB 来自 `VTDecoderXPCService`(PID 1847) |
+
+⇒ v2 的实际行为等价于 v1（只多了无效的探测），登录卡死不是 v2 引入的新故障，而是 VCN0Dec 老问题在登录阶段复现。风暴节奏仍是每 6.7 秒一次（`wait time 1010ms`，首个 5978ms）。
+
+但这一轮并非白跑：`ProbeMask=15` 直接证明 14.x 上 VCN 通道走的是 **X5000 自己的 `AMDHWChannel`**，真钩点就是：
+
+```
+__ZN27AMDRadeonX5000_AMDHWChannel14waitForHwStampEj
+```
+
+### 下一版设计要点
+
+1. 钩点改到 X5000 的 `waitForHwStamp`（带 `self` 指针，可按 (self,stamp) 精确定位到具体通道，无需写死通道号）。
+2. **返回值不自猜**：v1 直接返回 0，但该函数返回类型在符号里不可见（可能是 `bool`、也可能是 `UInt32` 状态码，0 的含义相反）。改为自校准——先观测原函数在“快速返回”时的返回值并存为成功样本，超时后回放这个样本值。
+3. 超时用耗时判定（`mach_absolute_time`），不用返回值猜。
+4. 先记录 `self / stamp / ret / elapsed`，按 (self,stamp) 连续 2 次超时才进入旁路，避免误伤初始化路径。
+5. 事件机层猜测符号保留但不再依赖（`EventStampHooked=0` 即说明无效）。
