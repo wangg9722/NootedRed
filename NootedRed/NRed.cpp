@@ -267,7 +267,9 @@ void NRed::writeReg32(const UInt32 reg, const UInt32 value) const
 // timer 兜底再跑一遍全量合成，实测占主线程 24.7% 样本。这里在原函数返回后按当前像素时钟
 // 补算真实刷新率，写回 fixed 16.16 格式。
 static mach_vm_address_t origGetInfoForMode{0};
+static mach_vm_address_t origGetTimingInfo{0};
 static bool gModeRefreshReported{false};
+static bool gModeTimingReported{false};
 
 static UInt32 nredComputeRefreshFixed(IOFramebuffer* const self)
 {
@@ -298,23 +300,65 @@ static IOReturn wrapGetInformationForDisplayMode(IOFramebuffer* const self, cons
     return ret;
 }
 
+static IOReturn wrapGetTimingInfoForDisplayMode(IOFramebuffer* const self, const IODisplayModeID mode, IOTimingInformation* const info)
+{
+    const IOReturn ret = FunctionCast(wrapGetTimingInfoForDisplayMode, origGetTimingInfo)(self, mode, info);
+    if (ret == kIOReturnSuccess && info != nullptr && (info->flags & kIODetailedTimingValid) != 0) {
+        auto& v2 = info->detailedInfo.v2;
+        const UInt32 hTotal = v2.horizontalActive + v2.horizontalBlanking;
+        const UInt32 vTotal = v2.verticalActive + v2.verticalBlanking;
+        if (!gModeTimingReported) {
+            gModeTimingReported = true;
+            SYSLOG("NRed", "timing: mode=%d flags=0x%X clk=%llu hA=%u hB=%u vA=%u vB=%u", (int) mode, info->flags,
+                   v2.pixelClock, v2.horizontalActive, v2.horizontalBlanking, v2.verticalActive, v2.verticalBlanking);
+        }
+        if (v2.pixelClock == 0) {
+            if (auto* const n = OSDynamicCast(OSNumber, self->getProperty("IOFBCurrentPixelClock"))) {
+                v2.pixelClock = n->unsigned64BitValue();
+            }
+        }
+        if (hTotal != 0 && vTotal != 0 && v2.pixelClock != 0) {
+            const UInt64 hz = (v2.pixelClock << 16) / (static_cast<UInt64>(hTotal) * vTotal);
+            if (hz >= (20ULL << 16) && hz <= (240ULL << 16)) {
+                NRed::singleton().setProp32("NRedModeTimingFixed", static_cast<UInt32>(hz));
+            }
+        }
+    }
+    return ret;
+}
+
 void NRed::patchDisplayModeRefresh(KernelPatcher& patcher, const size_t id, const mach_vm_address_t slide, const size_t size)
 {
     if (!this->attributes.isRenoir()) { return; }
 
     // 符号取自 SystemKernelExtensions.kc 明文符号表（唯一实现，无 X5000 版本）：
     // _ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation
-    static const char* const syms[] = {
+    static const char* const infoSyms[] = {
         "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation",
     };
+    static const char* const timingSyms[] = {
+        "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer27getTimingInfoForDisplayModeEiP19IOTimingInformation",
+    };
 
-    for (const auto sym : syms) {
+    bool hooked = false;
+    for (const auto sym : infoSyms) {
         KernelPatcher::RouteRequest request{sym, wrapGetInformationForDisplayMode, origGetInfoForMode};
         if (patcher.routeMultiple(id, &request, 1, slide, size)) {
             this->setProp32("NRedModeRefreshHook", 1);
-            SYSLOG("NRed", "mode refresh: eDP refreshRate fix installed (%s)", sym);
-            return;
+            hooked = true;
+            break;
         }
+    }
+    for (const auto sym : timingSyms) {
+        KernelPatcher::RouteRequest request{sym, wrapGetTimingInfoForDisplayMode, origGetTimingInfo};
+        if (patcher.routeMultiple(id, &request, 1, slide, size)) {
+            this->setProp32("NRedModeTimingHook", 1);
+            hooked = true;
+            break;
+        }
+    }
+    if (hooked) {
+        SYSLOG("NRed", "mode refresh: eDP refreshRate fix installed");
     }
     // 其他 kext 上找不到该符号属正常，静默跳过。
 }
