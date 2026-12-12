@@ -68,6 +68,8 @@ void NRed::init()
         [](void* const, KernelPatcher& patcher)
         {
             singleton().processPatcher();
+            // 必须在 processPatcher 之后：那里才按 deviceID 填好 Renoir/Cezanne 属性。
+            singleton().patchDisplayModeRefresh(patcher);
             UserSurfaceSync::init(patcher);
             UserVideoDecode::init(patcher);
             UserMtlShaderEngine::processPatcher(patcher);
@@ -175,10 +177,17 @@ void NRed::processPatcher()
             this->attributes.setRenoir();
             this->enumRevision = 0x91;
         } break;
-        case 0x15E7:
-        case 0x1638: {
+        case 0x15E7: {
             this->attributes.setRenoir();
             this->attributes.setGreenSardine();
+            this->enumRevision = 0xA1;
+        } break;
+        case 0x1638: {
+            // Cezanne：与 Renoir 共用 GCN 后端与固件格式，但 VCN 记账/复位时序需单独标记，
+            // 供 VCN 层按型号选择修复路径（见 VCN::init 的 vcnRepairPlatform）。
+            this->attributes.setRenoir();
+            this->attributes.setGreenSardine();
+            this->attributes.setCezanne();
             this->enumRevision = 0xA1;
         } break;
         default: PANIC("NRed", "Unknown device ID: 0x%X", this->deviceID);
@@ -250,4 +259,62 @@ void NRed::writeReg32(const UInt32 reg, const UInt32 value) const
         this->rmmioPtr[PCIE_INDEX2] = reg;
         this->rmmioPtr[PCIE_DATA2]  = value;
     }
+}
+
+// ---- eDP/内屏 mode 表 refreshRate 缺失修复 ----
+// Apple 的 AMDFramebuffer 在内屏路径构造 IODisplayModeInformation 时 refreshRate 恒为 0
+// （外屏同 GPU 同驱动则正常报 60）。CoreDisplay 据此算不出刷新率，WindowServer 只能用
+// timer 兜底再跑一遍全量合成，实测占主线程 24.7% 样本。这里在原函数返回后按当前像素时钟
+// 补算真实刷新率，写回 fixed 16.16 格式。
+static mach_vm_address_t origGetInfoForMode{0};
+static bool gModeRefreshReported{false};
+
+static UInt32 nredComputeRefreshFixed(IOFramebuffer* const self)
+{
+    UInt32 clock = 0;
+    UInt32 count = 0;
+    if (auto* const n = OSDynamicCast(OSNumber, self->getProperty("IOFBCurrentPixelClock")))
+    { clock = n->unsigned32BitValue(); }
+    if (auto* const n = OSDynamicCast(OSNumber, self->getProperty("IOFBCurrentPixelCountReal")))
+    { count = n->unsigned32BitValue(); }
+    if (clock != 0 && count != 0) {
+        const UInt32 hz = clock / count;
+        if (hz >= 20 && hz <= 240) { return hz << 16; }
+    }
+    return 60U << 16;
+}
+
+static IOReturn wrapGetInformationForDisplayMode(IOFramebuffer* const self, const IODisplayModeID mode,
+                                                 IODisplayModeInformation* const info)
+{
+    const IOReturn ret = FunctionCast(wrapGetInformationForDisplayMode, origGetInfoForMode)(self, mode, info);
+    if (ret == kIOReturnSuccess && info != nullptr && info->refreshRate == 0) {
+        info->refreshRate = nredComputeRefreshFixed(self);
+        if (!gModeRefreshReported) {
+            gModeRefreshReported = true;
+            NRed::singleton().setProp32("NRedModeRefreshFixed", 1);
+        }
+    }
+    return ret;
+}
+
+void NRed::patchDisplayModeRefresh(KernelPatcher& patcher)
+{
+    if (!this->attributes.isRenoir()) { return; }
+
+    static const char* const syms[] = {
+        "__ZNK13IOFramebuffer29getInformationForDisplayModeEiP24IODisplayModeInformation",
+        "__ZN13IOFramebuffer29getInformationForDisplayModeEiP24IODisplayModeInformation",
+        "__ZNK13IOFramebuffer29getInformationForDisplayModeEjP24IODisplayModeInformation",
+    };
+
+    for (const auto sym : syms) {
+        KernelPatcher::RouteRequest request{sym, wrapGetInformationForDisplayMode, origGetInfoForMode};
+        if (patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
+            this->setProp32("NRedModeRefreshHook", 1);
+            SYSLOG("NRed", "mode refresh: eDP refreshRate fix installed (%s)", sym);
+            return;
+        }
+    }
+    SYSLOG("NRed", "mode refresh: IOFramebuffer::getInformationForDisplayMode not found, skipped");
 }

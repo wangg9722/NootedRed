@@ -34,6 +34,16 @@ namespace
     mach_vm_address_t       signalOriginal{0};
     mach_vm_address_t       waitStampOriginal{0};
     mach_vm_address_t       eventStampOriginal{0};
+    // VCN2 复位 power-cycle 相关
+    constexpr UInt32        kVCNDecChannel{8};    // eAMDAccelVideoChannel: 解码
+    mach_vm_address_t       engineResetOriginal{0};
+    mach_vm_address_t       releaseHardwareAddr{0};
+    mach_vm_address_t       getHwChannelAddr{0};
+    mach_vm_address_t       channelResetAddr{0};
+    void*                   vcnEngine{nullptr};
+    UInt32                  engineResets{0};
+    UInt32                  submitSeen{0};
+    bool                    engineResetHook{false};
     bool                    eventStampHooked{false};
     bool                    stormGuard{true};
     UInt32                  stampTimeouts{0}, stormEngages{0}, stormSkipped{0};
@@ -192,10 +202,69 @@ namespace
     bool initHardware(void* self, UInt32 channel)
     {
         const auto result = reinterpret_cast<bool (*)(void*, UInt32)>(initHardwareOriginal)(self, channel);
+        // 记下 VCN2 引擎实例：engineReset 只对这个对象做 power-cycle，其它引擎（GFX/SDMA）原样放行。
+        if (self != nullptr) { vcnEngine = self; }
         NRed::singleton().setProp32("NRedVCNLastHardwareInit", result);
         auto count = __atomic_fetch_add(&hardwareInitCount, 1U, __ATOMIC_RELAXED);
         if (count < 16) { SYSLOG("VCN", "initHardware channel=%u result=%u", channel, result); }
         return result;
+    }
+
+    // ---- VCN2 复位：真正 power-cycle ----
+    // 原生 AMDHWEngine::reset 在 VCN2 上提前返回（ring reset type 为 0xE 未初始化，*maskOut 留 0），
+    // 于是 AMDHardware::resetHardware 不会去 reset 那条挂死的 HWChannel，时间戳永远不退休；
+    // 而 AMDVCN2DecRing::reset() 是空桩，单靠环 vtable+0x130 也救不回来。
+    // 参考 d0c9d74：把 *maskOut 填成 (1<<channelIndex) 让原生路径去 reset 通道，再自己做
+    // releaseHardware → ring vtable+0x130 → initHardware 的整段上下电。
+    // 回退：-NRedNoVCNEngineReset
+    bool engineReset(void* self, UInt32 ringType, UInt32* resetMaskOut)
+    {
+        using Reset = bool (*)(void*, UInt32, UInt32*);
+        // 只接管我们见过的 VCN2 引擎实例；其余引擎（GFX/compute/SDMA）走原生实现。
+        if (self == nullptr || self != vcnEngine || ringType >= 3 || engineResetOriginal == 0) {
+            return engineResetOriginal != 0 ? reinterpret_cast<Reset>(engineResetOriginal)(self, ringType, resetMaskOut)
+                                            : false;
+        }
+
+        if (resetMaskOut != nullptr) { *resetMaskOut = 0; }
+
+        void* hwChannel = getHwChannelAddr != 0
+                            ? reinterpret_cast<void* (*)(void*, UInt32)>(getHwChannelAddr)(self, ringType)
+                            : nullptr;
+        if (hwChannel != nullptr) {
+            const UInt32 channelIndex = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(hwChannel) + 0x0C);
+            if (resetMaskOut != nullptr && channelIndex < 32) {
+                *resetMaskOut = (1U << channelIndex);
+            }
+            else if (channelResetAddr != 0) {
+                reinterpret_cast<void (*)(void*)>(channelResetAddr)(hwChannel);
+            }
+        }
+
+        const UInt32 vcnChannel = kVCNDecChannel + ringType;
+        if (releaseHardwareAddr != 0) {
+            reinterpret_cast<bool (*)(void*, UInt32)>(releaseHardwareAddr)(self, vcnChannel);
+        }
+
+        void* const hwRing = *reinterpret_cast<void**>(static_cast<UInt8*>(self) + 0x50 + ringType * sizeof(void*));
+        if (hwRing != nullptr) {
+            void* const vtable = *reinterpret_cast<void**>(hwRing);
+            if (vtable != nullptr) {
+                auto* const ringInitHw = *reinterpret_cast<void (**)(void*)>(static_cast<UInt8*>(vtable) + 0x130);
+                if (ringInitHw != nullptr) { ringInitHw(hwRing); }
+            }
+        }
+
+        bool reinitOk = false;
+        if (initHardwareOriginal != 0) {
+            reinitOk = reinterpret_cast<bool (*)(void*, UInt32)>(initHardwareOriginal)(self, vcnChannel);
+        }
+
+        const auto count = __atomic_fetch_add(&engineResets, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNEngineResets", count);
+        SYSLOG("VCN", "engineReset: VCN2 power-cycle channel=%u ringType=%u reinit=%u count=%u", vcnChannel, ringType,
+               reinitOk, count);
+        return true;
     }
 
 
@@ -322,9 +391,12 @@ namespace
     {
         using Submit  = UInt64 (*)(void*, void*);
         auto original = reinterpret_cast<Submit>(submitOriginal);
-        const auto result = original ? original(self, info) : 0;
+        // Sample the flags before the original runs: it consumes the descriptor and may clear it.
+        const UInt32 flags  = info != nullptr ? *reinterpret_cast<const UInt32*>(info) : 0;
+        const auto   result = original ? original(self, info) : 0;
+        const auto   seen   = __atomic_fetch_add(&submitSeen, 1U, __ATOMIC_RELAXED) + 1;
+        if ((seen & 0x3FU) == 0) { NRed::singleton().setProp32("NRedVCNSubmitSeen", seen); }
         if (!skipRetire || !self || !info) { return result; }
-        const UInt32 flags = *reinterpret_cast<const UInt32*>(info);
         if ((flags & 0x2U) == 0) { return result; }
 
         const UInt32 submitted = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x80);
@@ -437,6 +509,28 @@ namespace
         }
         NRed::singleton().setProp32("NRedVCNSkipRetire", haveSubmit);
         if (!haveSubmit) { SYSLOG("VCN", "skip-replay retire hook unavailable"); }
+
+        // 3) 复位路径：VCN2 真正上下电。原生 reset 在 VCN2 上留 mask=0 直接返回，
+        //    挂死的环永远不会被 reset，于是只能靠整卡复位，形成 6~7 秒一轮的风暴。
+        bool haveReset = !checkKernelArgument("-NRedNoVCNEngineReset");
+        if (haveReset) {
+            haveReset = resolve(patcher, id, "__ZN26AMDRadeonX6000_AMDHWEngine5resetE18_eAMD_HW_RING_TYPEPj",
+                                engineResetOriginal, slide, size);
+        }
+        if (haveReset) {
+            resolve(patcher, id, "__ZN30AMDRadeonX6000_AMDVCN2HWEngine15releaseHardwareE21eAMDAccelVideoChannel",
+                    releaseHardwareAddr, slide, size);
+            resolve(patcher, id, "__ZN26AMDRadeonX6000_AMDHWEngine12getHWChannelE18_eAMD_HW_RING_TYPE",
+                    getHwChannelAddr, slide, size);
+            resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel5resetEv", channelResetAddr, slide, size);
+            KernelPatcher::RouteRequest route{"__ZN26AMDRadeonX6000_AMDHWEngine5resetE18_eAMD_HW_RING_TYPEPj",
+                                              engineReset, engineResetOriginal};
+            haveReset = patcher.routeMultiple(id, &route, 1, slide, size);
+            patcher.clearError();
+        }
+        engineResetHook = haveReset;
+        NRed::singleton().setProp32("NRedVCNEngineResetHook", haveReset ? 1 : 0);
+        if (!haveReset) { SYSLOG("VCN", "engine reset power-cycle hook unavailable"); }
         return true;
     }
 

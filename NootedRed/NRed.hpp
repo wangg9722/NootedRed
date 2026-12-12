@@ -19,6 +19,7 @@ class NRed
         static constexpr UInt8 IsRenoir       = getBit(2);
         static constexpr UInt8 IsRenoirE      = getBit(3);
         static constexpr UInt8 IsGreenSardine = getBit(4);
+        static constexpr UInt8 IsCezanne      = getBit(5);
 
         UInt8 value{0};
 
@@ -28,12 +29,14 @@ class NRed
         constexpr bool isRenoir() const { return (this->value & IsRenoir) != 0; }
         constexpr bool isRenoirE() const { return (this->value & IsRenoirE) != 0; }
         constexpr bool isGreenSardine() const { return (this->value & IsGreenSardine) != 0; }
+        constexpr bool isCezanne() const { return (this->value & IsCezanne) != 0; }
 
         constexpr void setPicasso() { this->value |= IsPicasso; }
         constexpr void setRaven2() { this->value |= IsRaven2; }
         constexpr void setRenoir() { this->value |= IsRenoir; }
         constexpr void setRenoirE() { this->value |= IsRenoirE; }
         constexpr void setGreenSardine() { this->value |= IsGreenSardine; }
+        constexpr void setCezanne() { this->value |= IsCezanne; }
     };
 
     Attributes       attributes;           // TODO: Remove!
@@ -61,6 +64,11 @@ public:
     void publishGLBundleName();
     void hwLateInit();        // TODO: Remove!
     void processPatcher();    // TODO: Remove!
+
+    // 内屏（eDP）mode 表 refreshRate 缺失修复：Apple 的 AMDFramebuffer 在 eDP 路径上
+    // 不给 IODisplayModeInformation.refreshRate 赋值，导致 CoreDisplay/WindowServer 无法
+    // 用 display-link 做帧同步，每帧额外跑一次 timer 全量合成（实测占 WindowServer 24.7% CPU）。
+    void patchDisplayModeRefresh(KernelPatcher& patcher);    // TODO: Remove!
 
     void   setProp32(const char* key, UInt32 value) const;    // TODO: Remove!
     bool   isMmioReady() const { return this->rmmio != nullptr && this->rmmioPtr != nullptr; }    // TODO: Remove!
