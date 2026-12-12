@@ -63,6 +63,7 @@ void NRed::init()
     lilu.onKextLoadForce(&kextRadeonX5000);
     lilu.onKextLoadForce(&kextAGDP);
     lilu.onKextLoadForce(&kextAppleGFXHDA);
+    lilu.onKextLoadForce(&kextIOGraphicsFamily);
 
     lilu.onPatcherLoadForce(
         [](void* const, KernelPatcher& patcher)

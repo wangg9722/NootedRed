@@ -18,6 +18,9 @@
 #include <Headers/kern_util.hpp>
 #include <IOKit/IOReturn.h>
 #include <IOKit/IOTypes.h>
+#include <IOKit/IOService.h>
+#include <libkern/c++/OSString.h>
+#include <IOKit/pci/IOPCIDevice.h>
 #include <IOKit/acpi/IOACPIPlatformExpert.h>
 #include <Kexts.hpp>
 #include <NRed.hpp>
@@ -188,6 +191,15 @@ X6000FB& X6000FB::singleton() { return moduleInstance; }
 
 void X6000FB::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
 {
+    if (kextIOGraphicsFamily.loadIndex == id) {
+        KernelPatcher::RouteRequest request{"__ZN21AppleBacklightDisplay5startEP9IOService", wrapDisplayStart,
+                                            this->orgDisplayStart};
+        if (!patcher.routeMultiple(id, &request, 1, slide, size)) {
+            kprintf("NRed: failed to route AppleBacklightDisplay start\n");
+        }
+        return;
+    }
+
     if (kextRadeonX6000Framebuffer.loadIndex != id) { return; }
 
     NRed::singleton().hwLateInit();
@@ -303,6 +315,11 @@ void X6000FB::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t s
             this->orgCreateRegisterAccess};
         PANIC_COND(!patcher.routeMultiple(id, &request, 1, slide, size), "X6000FB",
                    "Failed to route createRegisterAccess");
+        KernelPatcher::RouteRequest edidRequest{
+            "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer5startEP9IOService", wrapFramebufferStart,
+            this->orgFramebufferStart};
+        PANIC_COND(!patcher.routeMultiple(id, &edidRequest, 1, slide, size), "X6000FB",
+                   "Failed to route AMD framebuffer start");
     }
 
     if (NRed::singleton().getAttributes().isRenoir()) {
@@ -607,6 +624,108 @@ IOReturn X6000FB::wrapReportCapabilitiesLinkInfo(void* const self)
     const auto ret = FunctionCast(wrapReportCapabilitiesLinkInfo, singleton().orgReportCapabilitiesLinkInfo)(self);
     NRedAudio::singleton().onLinkCapabilitiesReported();
     return ret;
+}
+
+IOReturn X6000FB::wrapFramebufferStart(IOService* const self, IOService* const provider)
+{
+    using orig_t = IOReturn (*)(IOService*, IOService*);
+    auto orig = reinterpret_cast<orig_t>(singleton().orgFramebufferStart);
+    auto* s0 = OSString::withCString("fb-entered");
+    if (s0 != nullptr) { self->setProperty("NRedEDIDStage", s0); s0->release(); }
+    IOReturn r = orig(self, provider);
+
+    // 自身已有 EDID 才能按厂商/型号匹配，绝不盲覆盖（外屏不能被内屏 EDID 污染）
+    auto* own = OSDynamicCast(OSData, self->getProperty("IODisplayEDID"));
+    if (own == nullptr || own->getLength() < 12) {
+        auto* s = OSString::withCString("fb-no-own-edid");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return r;
+    }
+
+    IOService* dev = provider;
+    while (dev != nullptr && OSDynamicCast(IOPCIDevice, dev) == nullptr) { dev = dev->getProvider(); }
+    if (dev == nullptr) {
+        auto* s = OSString::withCString("fb-no-pci");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return r;
+    }
+
+    const UInt8* ob = static_cast<const UInt8*>(own->getBytesNoCopy());
+    char key[64];
+    for (int i = 0; i < 10; ++i) {
+        snprintf(key, sizeof(key), "AAPL%02d,override-no-connect", i);
+        auto* d = OSDynamicCast(OSData, dev->getProperty(key));
+        if (d == nullptr || d->getLength() < 12) { continue; }
+        const UInt8* eb = static_cast<const UInt8*>(d->getBytesNoCopy());
+        if (eb == nullptr) { continue; }
+        // 已经就是修后版本则跳过（避免重复覆盖）
+        if (own->getLength() == d->getLength()) {
+            bool same = true;
+            for (size_t k = 0; k < d->getLength(); ++k) { if (ob[k] != eb[k]) { same = false; break; } }
+            if (same) { continue; }
+        }
+        // EDID bytes 8..11 = manufacturer + product code
+        if (ob[8] != eb[8] || ob[9] != eb[9] || ob[10] != eb[10] || ob[11] != eb[11]) { continue; }
+        self->setProperty("IODisplayEDID", d);
+        auto* s = OSString::withCString("fb-applied");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return r;
+    }
+
+    auto* s = OSString::withCString("fb-no-match");
+    if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+    return r;
+}
+
+IOReturn X6000FB::wrapDisplayStart(IOService* const self, IOService* const provider)
+{
+    using orig_t = IOReturn (*)(IOService*, IOService*);
+    auto orig = reinterpret_cast<orig_t>(singleton().orgDisplayStart);
+    auto* s0 = OSString::withCString("disp-entered");
+    if (s0 != nullptr) { self->setProperty("NRedEDIDStage", s0); s0->release(); }
+
+    // 只 hook 了 AppleBacklightDisplay（内屏），外屏 AppleDisplay 不走这里
+    IOService* pci = nullptr;
+    for (IOService* cur = provider; cur != nullptr; cur = cur->getProvider()) {
+        if (pci == nullptr) { pci = OSDynamicCast(IOPCIDevice, cur); }
+        if (pci != nullptr) { break; }
+    }
+    if (pci == nullptr) {
+        auto* s = OSString::withCString("disp-no-pci");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return orig(self, provider);
+    }
+
+    // 取硬件 EDID 的厂商/型号做匹配依据
+    auto* own = OSDynamicCast(OSData, self->getProperty("IODisplayEDID"));
+    const UInt8* ob = (own != nullptr && own->getLength() >= 12)
+                      ? static_cast<const UInt8*>(own->getBytesNoCopy()) : nullptr;
+
+    char key[64];
+    OSData* hit = nullptr;
+    for (int i = 0; i < 10; ++i) {
+        snprintf(key, sizeof(key), "AAPL%02d,override-no-connect", i);
+        auto* d = OSDynamicCast(OSData, pci->getProperty(key));
+        if (d == nullptr || (d->getLength() != 128 && d->getLength() != 256)) { continue; }
+        if (ob != nullptr) {
+            const UInt8* eb = static_cast<const UInt8*>(d->getBytesNoCopy());
+            if (eb != nullptr && (ob[8] != eb[8] || ob[9] != eb[9] || ob[10] != eb[10] || ob[11] != eb[11])) { continue; }
+        }
+        hit = d;
+        break;
+    }
+    if (hit == nullptr) {
+        auto* s = OSString::withCString("disp-no-key");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return orig(self, provider);
+    }
+
+    // IODisplay::start 会优先读本节点属性，因此必须在 orig 之前写入
+    self->setProperty("IODisplayEDID", hit);
+    if (provider != nullptr) { provider->setProperty("IODisplayEDID", hit); }
+    auto* s2 = OSString::withCString("disp-applied");
+    if (s2 != nullptr) { self->setProperty("NRedEDIDStage", s2); s2->release(); }
+    return orig(self, provider);
 }
 
 void X6000FB::wrapDpReceiverPowerCtrl(void* const link, const bool powerOn)

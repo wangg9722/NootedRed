@@ -13,3 +13,4 @@ extern KernelPatcher::KextInfo kextAppleBacklight;
 extern KernelPatcher::KextInfo kextAppleMCCSControl;
 extern KernelPatcher::KextInfo kextAGDP;
 extern KernelPatcher::KextInfo kextAppleGFXHDA;
+extern KernelPatcher::KextInfo kextIOGraphicsFamily;
