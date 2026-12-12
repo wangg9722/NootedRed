@@ -69,7 +69,6 @@ void NRed::init()
         {
             singleton().processPatcher();
             // 必须在 processPatcher 之后：那里才按 deviceID 填好 Renoir/Cezanne 属性。
-            singleton().patchDisplayModeRefresh(patcher);
             UserSurfaceSync::init(patcher);
             UserVideoDecode::init(patcher);
             UserMtlShaderEngine::processPatcher(patcher);
@@ -86,6 +85,7 @@ void NRed::init()
             Backlight::singleton().processKext(patcher, id, slide, size);
             DebugEnabler::singleton().processKext(patcher, id, slide, size);
             X6000FB::singleton().processKext(patcher, id, slide, size);
+            singleton().patchDisplayModeRefresh(patcher, id, slide, size);
             AppleGFXHDA::singleton().processKext(patcher, id, slide, size);
             X5000HWLibs::singleton().processKext(patcher, id, slide, size);
             VCN::processKext(patcher, id, slide, size);
@@ -298,23 +298,23 @@ static IOReturn wrapGetInformationForDisplayMode(IOFramebuffer* const self, cons
     return ret;
 }
 
-void NRed::patchDisplayModeRefresh(KernelPatcher& patcher)
+void NRed::patchDisplayModeRefresh(KernelPatcher& patcher, const size_t id, const mach_vm_address_t slide, const size_t size)
 {
     if (!this->attributes.isRenoir()) { return; }
 
+    // 真实现是 AMDFramebuffer 子类（IOFramebuffer 版本是纯虚，内核导出表里没有实现符号）
     static const char* const syms[] = {
-        "__ZNK13IOFramebuffer29getInformationForDisplayModeEiP24IODisplayModeInformation",
-        "__ZN13IOFramebuffer29getInformationForDisplayModeEiP24IODisplayModeInformation",
-        "__ZNK13IOFramebuffer29getInformationForDisplayModeEjP24IODisplayModeInformation",
+        "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEjP24IODisplayModeInformation",
+        "__ZN35AMDRadeonX5000_AmdRadeonFramebuffer28getInformationForDisplayModeEjP24IODisplayModeInformation",
     };
 
     for (const auto sym : syms) {
         KernelPatcher::RouteRequest request{sym, wrapGetInformationForDisplayMode, origGetInfoForMode};
-        if (patcher.routeMultipleLong(KernelPatcher::KernelID, &request, 1)) {
+        if (patcher.routeMultiple(id, &request, 1, slide, size)) {
             this->setProp32("NRedModeRefreshHook", 1);
             SYSLOG("NRed", "mode refresh: eDP refreshRate fix installed (%s)", sym);
             return;
         }
     }
-    SYSLOG("NRed", "mode refresh: IOFramebuffer::getInformationForDisplayMode not found, skipped");
+    // 其他 kext 上找不到该符号属正常，静默跳过。
 }

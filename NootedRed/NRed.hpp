@@ -68,7 +68,7 @@ public:
     // 内屏（eDP）mode 表 refreshRate 缺失修复：Apple 的 AMDFramebuffer 在 eDP 路径上
     // 不给 IODisplayModeInformation.refreshRate 赋值，导致 CoreDisplay/WindowServer 无法
     // 用 display-link 做帧同步，每帧额外跑一次 timer 全量合成（实测占 WindowServer 24.7% CPU）。
-    void patchDisplayModeRefresh(KernelPatcher& patcher);    // TODO: Remove!
+    void patchDisplayModeRefresh(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size);    // TODO: Remove!
 
     void   setProp32(const char* key, UInt32 value) const;    // TODO: Remove!
     bool   isMmioReady() const { return this->rmmio != nullptr && this->rmmioPtr != nullptr; }    // TODO: Remove!
