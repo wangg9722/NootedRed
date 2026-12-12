@@ -38,3 +38,6 @@ build/
 **/xcshareddata/WorkspaceSettings.xcsettings
 .cache/
 clang_analyze/
+
+# IDE
+.idea/
