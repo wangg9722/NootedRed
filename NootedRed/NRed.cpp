@@ -302,10 +302,10 @@ void NRed::patchDisplayModeRefresh(KernelPatcher& patcher, const size_t id, cons
 {
     if (!this->attributes.isRenoir()) { return; }
 
-    // 真实现是 AMDFramebuffer 子类（IOFramebuffer 版本是纯虚，内核导出表里没有实现符号）
+    // 符号取自 SystemKernelExtensions.kc 明文符号表（唯一实现，无 X5000 版本）：
+    // _ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation
     static const char* const syms[] = {
-        "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEjP24IODisplayModeInformation",
-        "__ZN35AMDRadeonX5000_AmdRadeonFramebuffer28getInformationForDisplayModeEjP24IODisplayModeInformation",
+        "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer28getInformationForDisplayModeEiP24IODisplayModeInformation",
     };
 
     for (const auto sym : syms) {
