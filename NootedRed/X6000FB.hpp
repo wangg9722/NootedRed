@@ -34,6 +34,8 @@ class X6000FB
     mach_vm_address_t      orgCreateObjectInfo{0};
     mach_vm_address_t      orgCreateVramInfo{0};
     mach_vm_address_t      orgGetVendorInfo{0};
+    mach_vm_address_t      orgFramebufferStart{0};
+    mach_vm_address_t      orgDisplayStart{0};
     readBiosImage_t*       readEfiAtomBiosImage{nullptr};
     readBiosImage_t*       readPciAtomBiosImage{nullptr};
     validateBiosImage_t*   validateAtomBiosImage{nullptr};
@@ -60,6 +62,8 @@ private:
     static void                             wrapDpReceiverPowerCtrl(void* link, bool powerOn);
     static UInt32                           wrapControllerPowerUp(void* self);
     static IOReturn                         wrapReportCapabilitiesLinkInfo(void* self);
+    static IOReturn                         wrapFramebufferStart(IOService* self, IOService* provider);
+    static IOReturn                         wrapDisplayStart(IOService* self, IOService* provider);
     static void*                            wrapCreateObjectInfo(void* helper, UInt32 tableOffset);
     static AmdAtomVramInfo*                 wrapCreateVramInfo(AmdAtomFwHelper* biosHelper, UInt32 tableOffset);
     static IOReturn wrapGetVendorInfo(const void* self, AGDCVendorInfo_t* vendorInfo, size_t sizeofVendorInfo);

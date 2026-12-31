@@ -45,3 +45,11 @@ KernelPatcher::KextInfo kextAGDP{
 KernelPatcher::KextInfo kextAppleGFXHDA{
     "com.apple.driver.AppleGFXHDA", &pathAppleGFXHDA, 1, {true}, {}, KernelPatcher::KextInfo::Unloaded,
 };
+
+static const char* pathIOGraphicsFamily =
+    "/System/Library/Extensions/IOGraphicsFamily.kext/Contents/MacOS/IOGraphicsFamily";
+
+KernelPatcher::KextInfo kextIOGraphicsFamily{
+    "com.apple.iokit.IOGraphicsFamily", &pathIOGraphicsFamily, 1, {true}, {},
+    KernelPatcher::KextInfo::Unloaded,
+};

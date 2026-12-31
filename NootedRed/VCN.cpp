@@ -10,6 +10,7 @@
 #include <VCNCapabilities.hpp>
 #include <VCNKernelData.hpp>
 #include <VCNKernelProfiles.hpp>
+#include <kern/clock.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSMetaClass.h>
 
@@ -19,6 +20,10 @@ namespace
     static const char*      path = "/System/Library/Extensions/AMDRadeonX6000.kext/Contents/MacOS/AMDRadeonX6000";
     KernelPatcher::KextInfo x6000{"com.apple.kext.AMDRadeonX6000",  &path, 1, {true}, {},
                                   KernelPatcher::KextInfo::Unloaded};
+    // 事件机的印章等待与复位判定在这里，是 X5000/X6000 两条路径共用的收敛点。
+    static const char*      accelPath = "/System/Library/Extensions/IOAcceleratorFamily2.kext/Contents/MacOS/IOAcceleratorFamily2";
+    KernelPatcher::KextInfo accelFam{"com.apple.iokit.IOAcceleratorFamily2", &accelPath, 1, {true}, {},
+                                     KernelPatcher::KextInfo::Unloaded};
     bool                    requested{false}, has5000{false}, has6000{false}, hooks{false}, engineAllocated{false};
     bool                    loadAttempted{false}, loadCompleted{false};
     mach_vm_address_t       acceleratorStartOriginal{0};
@@ -27,6 +32,77 @@ namespace
     mach_vm_address_t       clientStart5000{0}, clientStop5000{0}, clientStart6000{0}, clientStop6000{0};
     mach_vm_address_t       copy5000{0}, copy6000{0}, sml5000{0}, sml6000{0}, initHardwareOriginal{0};
     mach_vm_address_t       signalOriginal{0};
+    mach_vm_address_t       waitStampOriginal{0};
+    // VCN0Dec 实际运行在 AMDRadeonX5000_AMDHWChannel 上：补齐 X5000 的等待/同步入口。
+    mach_vm_address_t       waitX5000Original{0}, tsUpdateX5000{0}, checkHwStampX5000{0};
+    mach_vm_address_t       tsUpdateX6000{0}, checkHwStampX6000{0};
+    UInt32                  hwStampSyncs{0};
+    // VCN 通道白名单：只有 VCN 引擎自己的 HWChannel 允许做印章重同步。
+    // waitForHwStamp 是 GFX/compute/SDMA/VCN 共用的方法，无差别改写会把合成 compute
+    // 的未完成 kernel 标记成完成，直接导致花屏（2026-12-14 07:42 computeUQ7 崩溃）。
+    mach_vm_address_t       initHardwareX5000Original{0}, getHwChannelX5000{0};
+    void*                   vcnChannels[8]{};
+    // 与 vcnChannels 一一对应的硬件通道号（+0x0C），用于在共用提交钩子上认出 VCN 通道。
+    UInt32                  vcnChannelIdx[8]{};
+    UInt32                  vcnChannelCount{0};
+    // VCN2 引擎实例集合：X5000 与 X6000 两套类名都可能参与 initHardware，
+    // 只用单个槽会被后写覆盖，导致通道判据恒 false（修复静默失效）。
+    void*                   vcnEngines[4]{};
+    UInt32                  vcnEngineCount{0};
+    // VCN2 复位 power-cycle 相关
+    constexpr UInt32        kVCNDecChannel{8};    // eAMDAccelVideoChannel: 解码
+    mach_vm_address_t       engineResetOriginal{0};
+    mach_vm_address_t       releaseHardwareAddr{0};
+    mach_vm_address_t       getHwChannelAddr{0};
+    mach_vm_address_t       channelResetAddr{0};
+    void*                   vcnEngine{nullptr};
+    UInt32                  engineResets{0};
+    UInt32                  submitSeen{0};
+    // 经过提交钩子的硬件通道号位图（bit N = 通道号 N），用于确认 VCN0Dec 是否走这条共用钩子。
+    UInt32                  submitIdxMask{0};
+    bool                    engineResetHook{false};
+    // 印章等待观测开关（默认开，只统计不改语义）：-NRedNoVCNStormGuard 关掉。
+    bool                    stampObserver{true};
+    UInt32                  stampTimeouts{0};
+    // 滞后救援开关（默认关）：-NRedVCNRetireRescue 打开。只在原生已超时且落后很小时推进印章。
+    bool                    retireRescue{false};
+    UInt32                  retireRescues{0};
+    // 提交侧卡死看门狗（-NRedVCNStallWatch）：2026-12-22 20:17 部署的"等待层救援"跑了 4 天一次都没触发
+    // （NRedVCNStampTimeouts 恒为 0），而同期 VCN0Dec 被复位 25 次 —— 说明 waitForHwStamp 根本不超时，
+    // 判 FenceNotRetired 并 restart_channel 的是上层事件机的 waitForStamp，救援挂错了层。
+    // 这里改在提交路径上判定：completed 连续 kStallNanos 没有前进而 submitted 还在前面，就是完成写回丢了。
+    bool                    stallWatch{false};
+    UInt32                  stallWatchCalls{0};
+    UInt32                  stallWatchRepairs{0};
+    constexpr UInt64        kStallNanos{2000000000ULL};
+    // 允许救援的最大落后量。2026-12-22 13:00 的 VCN0Dec 实测 Completed 0x09d7 / Submitted 0x09d9，
+    // 落后 2；落后超过这个量说明不是丢完成写回，而是环真的没在跑，必须交回驱动复位。
+    constexpr UInt32        kMaxRescueLag{8};
+    // 超时统计按通道各算一份，避免一条挂住的 VCN 通道把别的通道数据搅在一起。
+    // [arrsize(vcnChannels)] 是未登记通道的兜底槽。
+    struct StampSlot
+    {
+        void*  channel{nullptr};
+        UInt32 timeouts{0};
+        // 提交侧卡死看门狗用：completed 上次观测值与它最后一次前进的时刻。
+        UInt32     lastCompleted{0};
+        UInt64     lastAdvanceNs{0};
+        UInt32     stalls{0};
+    };
+    StampSlot stampSlots[arrsize(vcnChannels) + 1]{};
+    // ---- 复位发起链观测（只读；-NRedVCNResetProbe 打开）----
+    // 2026-12-21 15:06 复盘：5 次 GPU Reset（间隔 20 秒，报告里 Application=VTDecoderXPCServ）
+    // 期间 NRedVCNStampTimeouts 一次都没出现、NRedVCNSkipReplayRetired 也是 0。
+    // 说明复位既不是从我们挂的 waitForHwStamp 超时发起，也不是被跳过的 replay CB。
+    // 与其在错的门口继续伪造语义，这里先在 AMDHardware::resetHardware 上看住发起点，
+    // 并在复位瞬间抓一次 VCN 通道的 submitted/completed/HW 印章，
+    // 用来区分"印章落后于提交"（丢 EOP 写）还是"环根本没动"（硬件真挂）。
+    mach_vm_address_t resetHwX5000Original{0}, resetHwX6000Original{0};
+    UInt32            resetHwCount{0};
+    bool              resetProbe{false};
+    // 两套 kext 各自的加载偏移：复位调用点只记"kext 内偏移"，事后可以用 nm/反汇编
+    // 直接对到函数，不需要在运行态猜 slide。
+    mach_vm_address_t slideX5000{0}, slideX6000{0};
     void                    (*notifyAccess)(void*){nullptr};
     OSMetaClass*            engineClass{nullptr};
     OSMetaClass*            sharedClass{nullptr};
@@ -178,13 +254,443 @@ namespace
             reinterpret_cast<void (*)(void*)>(signalOriginal)(hardware);
         }
     }
+    void recordVcnChannel(void* channel)
+    {
+        if (!channel) { return; }
+        const auto count = __atomic_load_n(&vcnChannelCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnChannels); ++i) {
+            if (__atomic_load_n(&vcnChannels[i], __ATOMIC_ACQUIRE) == channel) { return; }
+        }
+        const auto slot = __atomic_fetch_add(&vcnChannelCount, 1U, __ATOMIC_ACQ_REL);
+        if (slot >= arrsize(vcnChannels)) { return; }
+        vcnChannels[slot] = channel;
+        // 同时记下它的硬件通道号（AMDHWChannel +0x0C，26.7.3 已核）。提交路径上的通道对象未必带同一个
+        // 引擎指针（AMDHWChannel::submitCommandBuffer 是 GFX/SDMA/VCN 共用的），按号匹配才可靠。
+        vcnChannelIdx[slot] = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(channel) + 0x0C);
+        NRed::singleton().setProp32("NRedVCNChannelIdx", vcnChannelIdx[slot]);
+    }
+
+    // 引擎/通道集合登记：X5000 与 X6000 两套类名都要记，避免后写覆盖。
+    void recordVcnEngine(void* engine)
+    {
+        if (!engine) { return; }
+        const auto count = __atomic_load_n(&vcnEngineCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnEngines); ++i) {
+            if (vcnEngines[i] == engine) { return; }
+        }
+        const auto slot = __atomic_fetch_add(&vcnEngineCount, 1U, __ATOMIC_ACQ_REL);
+        if (slot >= arrsize(vcnEngines)) { return; }
+        vcnEngines[slot] = engine;
+        if (vcnEngine == nullptr) { vcnEngine = engine; }   // engineReset 只用到引擎集合判定
+        NRed::singleton().setProp32("NRedVCNEngineCount", vcnEngineCount);
+    }
+
+    bool isVcnEngine(void* engine)
+    {
+        if (engine == nullptr) { return false; }
+        const auto count = __atomic_load_n(&vcnEngineCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnEngines); ++i) {
+            if (vcnEngines[i] == engine) { return true; }
+        }
+        return false;
+    }
+
+    // 按"通道归属的引擎"识别 VCN：channel+0x20 是引擎指针。
+    // 依据 26.7.3 AMDRadeonX5000_AMDHWChannel::timestampUpdated @0x436ad49：
+    //   mov rdi, qword ptr [rbx + 0x20]   ← 通道的引擎
+    bool isVcnEngineChannel(const void* self)
+    {
+        if (self == nullptr) { return false; }
+        const auto engine = *reinterpret_cast<void* const*>(static_cast<const UInt8*>(self) + 0x20);
+        return isVcnEngine(engine);
+    }
+
+    // 按硬件通道号认 VCN：提交钩子挂在 AMDHWChannel::submitCommandBuffer 上，GFX/SDMA/compute/VCN
+    // 全都从这儿过，而它们带出来的 +0x20 引擎指针并不总是与 initHardware 登记的是同一个对象。
+    // 通道号（+0x0C）是硬件固定值，登记时逐通道记下来再比对，既不写死也能稳定命中。
+    bool isVcnChannelByIndex(const void* self)
+    {
+        if (self == nullptr) { return false; }
+        const auto idx   = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x0C);
+        const auto count = __atomic_load_n(&vcnChannelCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnChannelIdx); ++i) {
+            if (vcnChannelIdx[i] == idx) { return true; }
+        }
+        return false;
+    }
+
+    bool isVcnChannel(const void* self) { return isVcnEngineChannel(self) || isVcnChannelByIndex(self); }
+
+    // 硬件完成印章：+0xC0 指向硬件写回的完成值（timestampUpdated @0x436ad7c 正是读它
+    // 得到 completed），+0x80 是 submitted。两者只读；这条路径不允许把未完成的活标成完成，
+    // 所以除了超时统计之外不对它们做任何改写。
+
     bool initHardware(void* self, UInt32 channel)
     {
         const auto result = reinterpret_cast<bool (*)(void*, UInt32)>(initHardwareOriginal)(self, channel);
+        // 记下 VCN2 引擎实例：engineReset 只对这些对象做 power-cycle，其它引擎（GFX/SDMA）原样放行。
+        recordVcnEngine(self);
+        // 引擎自己的解码/编码通道登记进白名单，后续印章重同步只作用在这几个对象上。
+        if (self != nullptr && getHwChannelAddr != 0) {
+            auto get = reinterpret_cast<void* (*)(void*, UInt32)>(getHwChannelAddr);
+            for (UInt32 rt = 0; rt < 3; ++rt) { recordVcnChannel(get(self, rt)); }
+            NRed::singleton().setProp32("NRedVCNChannels", vcnChannelCount);
+        }
+        NRed::singleton().setProp32("NRedVCNGetChannelAddr", getHwChannelAddr != 0 ? 1 : 0);
         NRed::singleton().setProp32("NRedVCNLastHardwareInit", result);
         auto count = __atomic_fetch_add(&hardwareInitCount, 1U, __ATOMIC_RELAXED);
         if (count < 16) { SYSLOG("VCN", "initHardware channel=%u result=%u", channel, result); }
         return result;
+    }
+
+    bool initHardwareX5000(void* self, UInt32 channel)
+    {
+        const auto result = reinterpret_cast<bool (*)(void*, UInt32)>(initHardwareX5000Original)(self, channel);
+        // X5000 这条路径同样要登记引擎，否则 isVcnEngineChannel 永远匹配不到（修复会静默失效）。
+        recordVcnEngine(self);
+        if (self != nullptr && getHwChannelX5000 != 0) {
+            auto get = reinterpret_cast<void* (*)(void*, UInt32)>(getHwChannelX5000);
+            for (UInt32 rt = 0; rt < 3; ++rt) { recordVcnChannel(get(self, rt)); }
+            NRed::singleton().setProp32("NRedVCNX5000Channels", vcnChannelCount);
+            SYSLOG("VCN", "X5000 VCN channels registered=%u", vcnChannelCount);
+        }
+        NRed::singleton().setProp32("NRedVCNX5000GetChannelAddr", getHwChannelX5000 != 0 ? 1 : 0);
+        return result;
+    }
+
+    // ---- VCN2 复位：真正 power-cycle ----
+    // 原生 AMDHWEngine::reset 在 VCN2 上提前返回（ring reset type 为 0xE 未初始化，*maskOut 留 0），
+    // 于是 AMDHardware::resetHardware 不会去 reset 那条挂死的 HWChannel，时间戳永远不退休；
+    // 而 AMDVCN2DecRing::reset() 是空桩，单靠环 vtable+0x130 也救不回来。
+    // 参考 d0c9d74：把 *maskOut 填成 (1<<channelIndex) 让原生路径去 reset 通道，再自己做
+    // releaseHardware → ring vtable+0x130 → initHardware 的整段上下电。
+    // 回退：-NRedNoVCNEngineReset
+    bool engineReset(void* self, UInt32 ringType, UInt32* resetMaskOut)
+    {
+        using Reset = bool (*)(void*, UInt32, UInt32*);
+        // 只接管我们见过的 VCN2 引擎实例；其余引擎（GFX/compute/SDMA）走原生实现。
+        if (self == nullptr || !isVcnEngine(self) || ringType >= 3 || engineResetOriginal == 0) {
+            return engineResetOriginal != 0 ? reinterpret_cast<Reset>(engineResetOriginal)(self, ringType, resetMaskOut)
+                                            : false;
+        }
+
+        if (resetMaskOut != nullptr) { *resetMaskOut = 0; }
+
+        void* hwChannel = getHwChannelAddr != 0
+                            ? reinterpret_cast<void* (*)(void*, UInt32)>(getHwChannelAddr)(self, ringType)
+                            : nullptr;
+        if (hwChannel != nullptr) {
+            const UInt32 channelIndex = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(hwChannel) + 0x0C);
+            if (resetMaskOut != nullptr && channelIndex < 32) {
+                *resetMaskOut = (1U << channelIndex);
+            }
+            else if (channelResetAddr != 0) {
+                reinterpret_cast<void (*)(void*)>(channelResetAddr)(hwChannel);
+            }
+        }
+
+        const UInt32 vcnChannel = kVCNDecChannel + ringType;
+        if (releaseHardwareAddr != 0) {
+            reinterpret_cast<bool (*)(void*, UInt32)>(releaseHardwareAddr)(self, vcnChannel);
+        }
+
+        void* const hwRing = *reinterpret_cast<void**>(static_cast<UInt8*>(self) + 0x50 + ringType * sizeof(void*));
+        if (hwRing != nullptr) {
+            void* const vtable = *reinterpret_cast<void**>(hwRing);
+            if (vtable != nullptr) {
+                auto* const ringInitHw = *reinterpret_cast<void (**)(void*)>(static_cast<UInt8*>(vtable) + 0x130);
+                if (ringInitHw != nullptr) { ringInitHw(hwRing); }
+            }
+        }
+
+        bool reinitOk = false;
+        if (initHardwareOriginal != 0) {
+            reinitOk = reinterpret_cast<bool (*)(void*, UInt32)>(initHardwareOriginal)(self, vcnChannel);
+        }
+
+        const auto count = __atomic_fetch_add(&engineResets, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNEngineResets", count);
+        SYSLOG("VCN", "engineReset: VCN2 power-cycle channel=%u ringType=%u reinit=%u count=%u", vcnChannel, ringType,
+               reinitOk, count);
+        return true;
+    }
+
+
+    // ---- 印章等待：只观测，不改语义 ----
+    // 2026-12-21 登录卡死复盘：waitForHwStamp 超时本身不是复位的起点，判 FenceNotRetired 的是上层
+    // IOAccelEventMachine2::waitForStamp（它自己会等满 5 秒）。所以在这层伪造"成功"毫无收敛作用：
+    //   · 重同步成功后 return 1 —— 事件机侧的印章依然没回收，照样 restart_channel VCN0Dec；
+    //   · 隔离期内直接放行 —— 硬件连工作都没收到，印章永远不前进，于是每 20 秒一轮复位风暴
+    //     （2026-12-21 00:53 的 6 份 gpuRestart 就是这个形状）。
+    // 两次登录事故（computeUQ7 每 12 秒复位、VCN0Dec 每 20 秒复位）本质是同一类"对调用方说谎"。
+    // 因此这里只做两件事：统计超时、限流打日志；返回值一律原样交回原生实现，复位语义由驱动自己判。
+
+    StampSlot& stampSlotFor(const void* channel)
+    {
+        const auto count = __atomic_load_n(&vcnChannelCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnChannels); ++i) {
+            if (vcnChannels[i] == channel) { return stampSlots[i]; }
+        }
+        return stampSlots[arrsize(vcnChannels)];
+    }
+
+    void noteStampTimeout(const char* who, void* self, UInt32 stamp)
+    {
+        const auto total = __atomic_fetch_add(&stampTimeouts, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNStampTimeouts", total);
+        auto&      slot  = stampSlotFor(self);
+        slot.channel     = self;
+        const auto mine  = __atomic_fetch_add(&slot.timeouts, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNStampTimeoutsChannel", mine);
+        if (total <= 8 || (total & 0x3FU) == 0) {
+            SYSLOG("VCN", "%s waitForHwStamp timeout: stamp 0x%X channel %p total %u this channel %u", who, stamp,
+                   self, total, mine);
+        }
+    }
+
+    // ---- 滞后救援（-NRedVCNRetireRescue，默认关）----
+    // 2026-12-22 13:00:57 的复位报告由驱动自己 dump 了全部通道时间戳，只有解码通道落后：
+    //   [12] VCN0Dec  CompletedTS 0x000009d7  SubmittedTS 0x000009d9   （差 2）
+    //   其余 20 个通道（GFX/SDMA0/computeUQ0-7/VCN0Enc/VCN0EncLLQ/VMPT）Completed==Submitted。
+    // 一个解码 CB 是毫秒级的活，原生等满超时后仍差 2，只能是最后两个 CB 的完成写回丢了，
+    // 通道不会自己退休，上层事件机随即判 FenceNotRetired 并 restart_channel。
+    // 与 2026-12-21 00:53 那次风暴的区别：那两次是"只改返回值"（重同步 return 1 / 隔离窗口放行），
+    // 通道与硬件印章一动不动，事件机侧照样等不到，于是每 20 秒一轮复位。这里改成写实值：
+    // 通道 completed 与 +0xC0 指向的硬件印章都推进到同一个 submitted，两层看到一致状态。
+    bool rescueLaggingStamp(void* self, UInt32 stamp)
+    {
+        if (!retireRescue || self == nullptr || !isVcnEngineChannel(self)) { return false; }
+        auto* const  base      = static_cast<UInt8*>(self);
+        const UInt32 submitted = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x80), __ATOMIC_ACQUIRE);
+        const UInt32 completed = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x84), __ATOMIC_ACQUIRE);
+        const UInt32 lag       = submitted - completed;
+        if (lag == 0 || lag > kMaxRescueLag) { return false; }
+        auto* const stampPtr = *reinterpret_cast<volatile UInt32* const*>(base + 0xC0);
+        if (stampPtr != nullptr && reinterpret_cast<UInt64>(stampPtr) >= 0xFFFFFF8000000000ULL) {
+            __atomic_store_n(stampPtr, submitted, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(reinterpret_cast<volatile UInt32*>(base + 0x84), submitted, __ATOMIC_RELEASE);
+        const auto count = __atomic_fetch_add(&retireRescues, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNRetireRescues", count);
+        if (count <= 8 || (count & 0x3FU) == 0) {
+            SYSLOG("VCN", "retire rescue: stamp 0x%X completed 0x%X -> 0x%X lag %u count %u", stamp, completed,
+                   submitted, lag, count);
+        }
+        return true;
+    }
+
+    // ---- 提交侧卡死看门狗（-NRedVCNStallWatch，默认关）----
+    // 事实链：2026-12-22 20:17 换上"等待层救援"后连续运行 4 天，期间 VCN0Dec 被复位 25 次
+    // （12-22 20:07 一波 25 次、12-26 13:37 起又涨到 25），但 NRedVCNStampTimeouts 与
+    // NRedVCNRetireRescues 一次都没出现 —— waitForHwStamp 从未超时，救援代码根本没被执行。
+    // 复位是由上层事件机 waitForStamp 判 FenceNotRetired 触发的，所以判定必须前移到提交路径：
+    // 解码 CB 是毫秒级的活，completed 连续 2 秒不动而 submitted 还在前面，就是完成写回丢了。
+    void stallWatchdog(void* self)
+    {
+        if (!stallWatch || self == nullptr || !isVcnChannel(self)) { return; }
+        // 进入判定的次数单独计数（含 VCN 判定命中的通道），第一次就写属性，便于重启后立刻确认路径是的。
+        const auto calls = __atomic_fetch_add(&stallWatchCalls, 1U, __ATOMIC_RELAXED) + 1;
+        if (calls <= 1 || (calls & 0x1FFU) == 0) { NRed::singleton().setProp32("NRedVCNStallWatchCalls", calls); }
+
+        auto* const  base      = static_cast<UInt8*>(self);
+        const UInt32 submitted = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x80), __ATOMIC_ACQUIRE);
+        const UInt32 completed = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x84), __ATOMIC_ACQUIRE);
+        auto&        slot      = stampSlotFor(self);
+        slot.channel           = self;
+
+        AbsoluteTime now{0};
+        UInt64       nowNs{0};
+        clock_get_uptime(&now);
+        absolutetime_to_nanoseconds(now, &nowNs);
+
+        if (completed != slot.lastCompleted) {
+            slot.lastCompleted = completed;
+            slot.lastAdvanceNs = nowNs;
+            return;
+        }
+        if (submitted == completed) { slot.lastAdvanceNs = nowNs; return; }
+        if (slot.lastAdvanceNs == 0) { slot.lastAdvanceNs = nowNs; return; }
+        if (nowNs - slot.lastAdvanceNs < kStallNanos) { return; }
+
+        auto* const stamp = *reinterpret_cast<volatile UInt32* const*>(base + 0xC0);
+        if (stamp != nullptr && reinterpret_cast<UInt64>(stamp) >= 0xFFFFFF8000000000ULL) {
+            __atomic_store_n(stamp, submitted, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(reinterpret_cast<volatile UInt32*>(base + 0x84), submitted, __ATOMIC_RELEASE);
+        slot.lastCompleted = submitted;
+        slot.lastAdvanceNs = nowNs;
+        const auto stalled = __atomic_fetch_add(&slot.stalls, 1U, __ATOMIC_RELAXED) + 1;
+        const auto total   = __atomic_fetch_add(&stallWatchRepairs, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNStallWatchRepairs", total);
+        if (total <= 8 || (total & 0x3FU) == 0) {
+            SYSLOG("VCN", "stall watchdog: completed 0x%X -> 0x%X (lag %u) repairs %u this channel %u", completed,
+                   submitted, submitted - completed, total, stalled);
+        }
+    }
+
+    UInt32 waitX5000Repair(void* self, UInt32 stamp)
+    {
+        using Wait    = UInt32 (*)(void*, UInt32);
+        auto original = reinterpret_cast<Wait>(waitX5000Original);
+        // 拿不到原生入口时保持历史行为（按成功放行），此时没有任何判据可用。
+        if (!original) { return 1; }
+        const auto result = original(self, stamp);
+        // 原生语义：非 0 = 印章已回收（成功），0 = 等不到（由调用方决定是否复位通道）。
+        if (result != 0) { return result; }
+        if (stampObserver) { noteStampTimeout("X5000", self, stamp); }
+        // 只有在原生已经放弃等待之后才尝试救援，且救援自身会把印章推到 submitted。
+        if (rescueLaggingStamp(self, stamp)) { return 1; }
+        return result;
+    }
+
+    UInt32 stormGuardWait(void* self, UInt32 stamp)
+    {
+        using Wait    = UInt32 (*)(void*, UInt32);
+        auto original = reinterpret_cast<Wait>(waitStampOriginal);
+        if (!original) { return 0; }
+        const auto result = original(self, stamp);
+        // 只统计 VCN2 引擎自己的通道；GFX/compute/SDMA 的超时与这里无关，不碰。
+        if (result == 0 && stampObserver && isVcnEngineChannel(self)) { noteStampTimeout("X6000", self, stamp); }
+        return result;
+    }
+
+    // ---- VCN 提交路径：回收被跳过的 replay CB ----
+    // 参考 weachy/vithalchowdary d0c9d74（Renoir 同 GPU 已验证）：
+    //   AMDVCN2DecChannel 提交时若 CB 带 flags & 0x02（skip guilty CB），原生实现直接返回，
+    //   既不写栅栏包也不敲 doorbell，该 CB 的 HW 时间戳永远不回收。
+    //   随后 waitForHwStamp 超时 → 事件机判 FenceNotRetired → restart_channel（只清 TS、不做
+    //   power-cycle）→ WPTR 归零、环永久卡死 → 复位风暴。
+    // 处置：在原函数返回后，按 AMDHWChannel 已验证偏移（+0x80 submitted / +0x84 completed /
+    //   +0xC0 HW 时间戳指针）无锁地把时间戳推进到 submitted，使栅栏可回收。
+    // 注意：不能在此调用 AMDHWChannel::reset()，AMDSWScheduler::advance() 已持有调度锁，
+    //   reset() 会走 resetHwChannel() 在同一把锁上自死锁。
+    // 回退：-NRedNoVCNSkipRetire
+    mach_vm_address_t submitOriginal{0}, submitX5000Original{0};
+    UInt32            submitRetired{0}, submitDropped{0};
+    bool              skipRetire{false};
+
+    // 判据改成"提交指针有没有推进"：CB 被丢弃时 +0x80 一动不动，
+    // 这比只看 flags 位可靠——位组合的含义会随版本漂移，指针不前进是硬事实。
+    UInt64 handleSubmit(const char* who, const char* dropProp, void* self, void* info,
+                        UInt64 (*original)(void*, void*))
+    {
+        const UInt32 flags = info != nullptr ? *reinterpret_cast<const UInt32*>(info) : 0;
+        UInt32       before = 0;
+        // 钩子是全通道共用的：把经过的硬件通道号记成位图，重启后一眼看出 VCN0Dec(12) 到底走不走这里。
+        if (self != nullptr) {
+            const auto idx = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x0C);
+            if (idx < 32 && (__atomic_load_n(&submitIdxMask, __ATOMIC_RELAXED) & (1U << idx)) == 0) {
+                const auto mask = __atomic_fetch_or(&submitIdxMask, 1U << idx, __ATOMIC_RELAXED) | (1U << idx);
+                NRed::singleton().setProp32("NRedVCNSubmitIdxMask", mask);
+            }
+        }
+        // 提交前先看一眼通道有没有卡住：卡住时先补印章，再让这次提交照常下发。
+        stallWatchdog(self);
+        if (self != nullptr) { before = *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x80); }
+        const auto result = original != nullptr ? original(self, info) : 0;
+        const auto after =
+            self != nullptr ? *reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x80) : 0;
+        const auto seen = __atomic_fetch_add(&submitSeen, 1U, __ATOMIC_RELAXED) + 1;
+        if ((seen & 0x3FU) == 0) { NRed::singleton().setProp32("NRedVCNSubmitSeen", seen); }
+        if (!skipRetire || self == nullptr || info == nullptr) { return result; }
+        if (after != before) { return result; }
+        if ((flags & 0x200U) == 0) { return result; }
+        if (!isVcnChannel(self)) { return result; }
+
+        // 丢弃已确认：+0x80 未推进且带跳过位。把时间戳推进到 submitted，让栅栏可回收。
+        auto* const completed = reinterpret_cast<volatile UInt32*>(static_cast<UInt8*>(self) + 0x84);
+        auto* const stamp     = *reinterpret_cast<volatile UInt32* const*>(static_cast<UInt8*>(self) + 0xC0);
+        const auto  submitted = before;
+        if (stamp != nullptr && stamp != completed) { __atomic_store_n(stamp, submitted, __ATOMIC_RELEASE); }
+        __atomic_store_n(completed, submitted, __ATOMIC_RELEASE);
+
+        const auto dropped = __atomic_fetch_add(&submitDropped, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32(dropProp, dropped);
+        const auto count = __atomic_fetch_add(&submitRetired, 1U, __ATOMIC_RELAXED) + 1;
+        NRed::singleton().setProp32("NRedVCNSkipReplayRetired", count);
+        if (count <= 8) {
+            SYSLOG("VCN", "%s retired dropped CB (flags=0x%X ts=0x%X retired=%u dropped=%u)", who, flags, submitted,
+                   count, dropped);
+        }
+        return result;
+    }
+
+    UInt64 submitCommandBuffer(void* self, void* info)
+    {
+        using Submit  = UInt64 (*)(void*, void*);
+        auto  original = reinterpret_cast<Submit>(submitOriginal);
+        return handleSubmit("X6000", "NRedVCNSubmitDroppedX6000", self, info, original);
+    }
+
+    // VCN0Dec 走的是 X5000 的通道实现：不挂这里，解码 CB 的丢弃永远看不到。
+    UInt64 submitCommandBufferX5000(void* self, void* info)
+    {
+        using Submit  = UInt64 (*)(void*, void*);
+        auto  original = reinterpret_cast<Submit>(submitX5000Original);
+        return handleSubmit("X5000", "NRedVCNSubmitDroppedX5000", self, info, original);
+    }
+
+    // ---- 复位发起链：只观测 ----
+    // AMDHWChannel 偏移（26.7.3 已核）：+0x0C channel index、+0x80 submitted、
+    // +0x84 completed、+0xC0 指向硬件写回的完成印章。全部只读。
+    void dumpVcnChannelState(const char* who)
+    {
+        const auto count = __atomic_load_n(&vcnChannelCount, __ATOMIC_ACQUIRE);
+        for (UInt32 i = 0; i < count && i < arrsize(vcnChannels); ++i) {
+            auto* const c = static_cast<UInt8*>(vcnChannels[i]);
+            if (c == nullptr) { continue; }
+            const UInt32 index     = *reinterpret_cast<const UInt32*>(c + 0x0C);
+            const UInt32 submitted = *reinterpret_cast<const UInt32*>(c + 0x80);
+            const UInt32 completed = *reinterpret_cast<const UInt32*>(c + 0x84);
+            auto* const  stampPtr  = *reinterpret_cast<UInt32* const*>(c + 0xC0);
+            // 只有落在内核地址区间才解引用，避免字段语义漂移时把探针本身变成崩溃点。
+            UInt32 stamp = 0xFFFFFFFFU;
+            if (stampPtr != nullptr && reinterpret_cast<UInt64>(stampPtr) >= 0xFFFFFF8000000000ULL) {
+                stamp = *stampPtr;
+            }
+            SYSLOG("VCN", "%s channel[%u] idx=%u submitted=0x%X completed=0x%X hwStamp=0x%X", who, i, index,
+                   submitted, completed, stamp);
+        }
+    }
+
+    void observeReset(const char* who, void* self, UInt32 mask, UInt64 caller, mach_vm_address_t slide)
+    {
+        const auto count = __atomic_fetch_add(&resetHwCount, 1U, __ATOMIC_RELAXED) + 1;
+        const auto offset =
+            (caller >= slide && slide != 0) ? static_cast<UInt32>(caller - slide) : 0xFFFFFFFFU;
+        NRed::singleton().setProp32("NRedVCNResetHWCount", count);
+        NRed::singleton().setProp32("NRedVCNResetHWMask", mask);
+        NRed::singleton().setProp32("NRedVCNResetHWIsVcn", isVcnEngine(self) ? 1 : 0);
+        // 复位发起点的 kext 内偏移：这是"谁把我们推到复位"的唯一线索，
+        // VCN0Dec 与 computeUQ7 两条风暴都汇到这里。
+        NRed::singleton().setProp32("NRedVCNResetHWCallerOffset", offset);
+        // 复位瞬间把通道级统计一起存下来：能直接看出复位前有没有观测到超时。
+        NRed::singleton().setProp32("NRedVCNResetHWStampTimeouts",
+                                    __atomic_load_n(&stampTimeouts, __ATOMIC_RELAXED));
+        NRed::singleton().setProp32("NRedVCNResetHWSubmits", __atomic_load_n(&submitSeen, __ATOMIC_RELAXED));
+        SYSLOG("VCN", "%s caller=+0x%X mask=0x%X isVcn=%u timeouts=%u count=%u", who, offset, mask,
+               isVcnEngine(self) ? 1 : 0, __atomic_load_n(&stampTimeouts, __ATOMIC_RELAXED), count);
+        if (count <= 8) { dumpVcnChannelState(who); }
+    }
+
+    bool resetHardwareX5000(void* self, UInt32 mask)
+    {
+        using Reset  = bool (*)(void*, UInt32);
+        auto  original = reinterpret_cast<Reset>(resetHwX5000Original);
+        if (original == nullptr) { return false; }
+        observeReset("resetHW-X5000", self, mask,
+                     reinterpret_cast<UInt64>(__builtin_return_address(0)), slideX5000);
+        return original(self, mask);
+    }
+
+    bool resetHardwareX6000(void* self, UInt32 mask)
+    {
+        using Reset  = bool (*)(void*, UInt32);
+        auto  original = reinterpret_cast<Reset>(resetHwX6000Original);
+        if (original == nullptr) { return false; }
+        observeReset("resetHW-X6000", self, mask,
+                     reinterpret_cast<UInt64>(__builtin_return_address(0)), slideX6000);
+        return original(self, mask);
     }
 
     bool install(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
@@ -234,7 +740,8 @@ namespace
             memcpy(reinterpret_cast<void*>(addresses[i]), replacement, sizeof(replacement));
         }
         MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
-        KernelPatcher::RouteRequest routes[] = {
+        // 基础路由：任一失败则回滚本函数已打上的代码补丁。
+        KernelPatcher::RouteRequest base[] = {
             {"__ZN26AMDRadeonX6000_AMDHardware22signalGPUWorkSubmittedEv", signalWork, signalOriginal},
             {"__ZN39AMDRadeonX6000_AMDAccelSharedUserClient5startEP9IOService", clientStart, clientStart6000},
             {"__ZN39AMDRadeonX6000_AMDAccelSharedUserClient4stopEP9IOService", clientStop, clientStop6000},
@@ -242,7 +749,7 @@ namespace
             {"__ZN30AMDRadeonX6000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel", initHardware,
              initHardwareOriginal},
         };
-        if (!patcher.routeMultiple(id, routes, arrsize(routes), slide, size)) {
+        if (!patcher.routeMultiple(id, base, arrsize(base), slide, size)) {
             patcher.clearError();
             if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) == KERN_SUCCESS) {
                 for (size_t i = 0; i < patchCount; ++i) {
@@ -251,6 +758,74 @@ namespace
                 MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
             }
             return false;
+        }
+
+        // 可选路由：缺失时只关闭对应子功能，不让既有补丁整体失败。
+        // 1) 印章等待：风暴守卫的肖位点。
+        resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel16timestampUpdatedEv", tsUpdateX6000, slide, size);
+        resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel15checkForHwStampEj", checkHwStampX6000, slide, size);
+        bool haveStamp =
+            resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel14waitForHwStampEj", waitStampOriginal, slide,
+                    size);
+        if (haveStamp) {
+            KernelPatcher::RouteRequest route{"__ZN27AMDRadeonX6000_AMDHWChannel14waitForHwStampEj", stormGuardWait,
+                                              waitStampOriginal};
+            haveStamp = patcher.routeMultiple(id, &route, 1, slide, size);
+            patcher.clearError();
+        }
+        if (!haveStamp) { NRed::singleton().setProp32("NRedVCNStormGuardMissing", 1); }
+
+        // 2) 提交路径：回收被跳过的 replay CB，治"WPTR 归零 + 印章永不回收"的死环。
+        bool haveSubmit = skipRetire;
+        if (haveSubmit) {
+            haveSubmit = resolve(patcher, id,
+                                 "__ZN27AMDRadeonX6000_AMDHWChannel19submitCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+                                 submitOriginal, slide, size);
+        }
+        if (haveSubmit) {
+            KernelPatcher::RouteRequest route{
+                "__ZN27AMDRadeonX6000_AMDHWChannel19submitCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+                submitCommandBuffer, submitOriginal};
+            haveSubmit = patcher.routeMultiple(id, &route, 1, slide, size);
+            patcher.clearError();
+        }
+        NRed::singleton().setProp32("NRedVCNSkipRetire", haveSubmit);
+        if (!haveSubmit) { SYSLOG("VCN", "skip-replay retire hook unavailable"); }
+
+        // 3) 复位路径：VCN2 真正上下电。原生 reset 在 VCN2 上留 mask=0 直接返回，
+        //    挂死的环永远不会被 reset，于是只能靠整卡复位，形成 6~7 秒一轮的风暴。
+        bool haveReset = !checkKernelArgument("-NRedNoVCNEngineReset");
+        if (haveReset) {
+            haveReset = resolve(patcher, id, "__ZN26AMDRadeonX6000_AMDHWEngine5resetE18_eAMD_HW_RING_TYPEPj",
+                                engineResetOriginal, slide, size);
+        }
+        if (haveReset) {
+            resolve(patcher, id, "__ZN30AMDRadeonX6000_AMDVCN2HWEngine15releaseHardwareE21eAMDAccelVideoChannel",
+                    releaseHardwareAddr, slide, size);
+            resolve(patcher, id, "__ZN26AMDRadeonX6000_AMDHWEngine12getHWChannelE18_eAMD_HW_RING_TYPE",
+                    getHwChannelAddr, slide, size);
+            resolve(patcher, id, "__ZN27AMDRadeonX6000_AMDHWChannel5resetEv", channelResetAddr, slide, size);
+            KernelPatcher::RouteRequest route{"__ZN26AMDRadeonX6000_AMDHWEngine5resetE18_eAMD_HW_RING_TYPEPj",
+                                              engineReset, engineResetOriginal};
+            haveReset = patcher.routeMultiple(id, &route, 1, slide, size);
+            patcher.clearError();
+        }
+        engineResetHook = haveReset;
+        NRed::singleton().setProp32("NRedVCNEngineResetHook", haveReset ? 1 : 0);
+        if (!haveReset) { SYSLOG("VCN", "engine reset power-cycle hook unavailable"); }
+
+        // 4) 复位发起链观测（-NRedVCNResetProbe）：只计数 + 抓通道状态，不改语义。
+        if (resetProbe) {
+            bool probed = resolve(patcher, id, "__ZN26AMDRadeonX6000_AMDHardware13resetHardwareEj",
+                                  resetHwX6000Original, slide, size);
+            if (probed) {
+                KernelPatcher::RouteRequest route{"__ZN26AMDRadeonX6000_AMDHardware13resetHardwareEj",
+                                                  resetHardwareX6000, resetHwX6000Original};
+                probed = patcher.routeMultiple(id, &route, 1, slide, size);
+                patcher.clearError();
+            }
+            NRed::singleton().setProp32("NRedVCNResetProbeX6000", probed ? 1 : 0);
+            SYSLOG("VCN", "X6000 resetHardware probe=%u", probed);
         }
         return true;
     }
@@ -261,8 +836,22 @@ void VCN::init()
 {
     // -NRedNoVCNEngine：仅关闭本地 VCN 引擎分配（保留用户态补丁），用于在旧系统上二分定位挂死来源。
     requested = checkKernelArgument("-NRedVideoFix") && !checkKernelArgument("-NRedNoVCNEngine");
+    // -NRedNoVCNStormGuard：只关闭印章超时观测计数，不影响驱动自身的复位语义。
+    stampObserver = !checkKernelArgument("-NRedNoVCNStormGuard");
+    // 回收被跳过 replay CB 的提交钩子默认关闭：它会在提交返回后强推通道时间戳，
+    // 属于经验补丁，打开用 -NRedVCNSkipRetire。
+    skipRetire = checkKernelArgument("-NRedVCNSkipRetire") && !checkKernelArgument("-NRedNoVCNSkipRetire");
+    // 复位发起链观测默认关：它只读数不改行为，但会在复位瞬间多打几行日志。
+    resetProbe = checkKernelArgument("-NRedVCNResetProbe");
+    // 滞后救援默认关：它会在原生等满超时后推进印章（落后 ≤8），属于行为改动，必须显式开启。
+    retireRescue = checkKernelArgument("-NRedVCNRetireRescue");
+    // 提交侧卡死看门狗默认关：它会主动补完成印章，属于行为改动，必须显式开启。
+    stallWatch = checkKernelArgument("-NRedVCNStallWatch");
     if (checkKernelArgument("-NRedVideoFix") && !requested) { NRed::singleton().setProp32("NRedVCNEngineDisabled", 1); }
-    if (requested) { lilu.onKextLoadForce(&x6000); }
+    if (requested) {
+        lilu.onKextLoadForce(&x6000);
+        lilu.onKextLoadForce(&accelFam);
+    }
 }
 bool VCN::ready()
 {
@@ -285,8 +874,22 @@ void* VCN::allocateEngine()
 void VCN::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
 {
     if (!supported()) { return; }
+
+    if (id == accelFam.loadIndex) {
+        // 事件机 waitForStamp 是所有通道共用的全局等待点，"连续超时后直接返回成功"
+        // 无法按通道区分。2026-12-14 实测：装上后 computeUQ7（WindowServer 合成 kernel）
+        // 被误判完成，登录界面花屏并复位。因此这里只保留探测，不安装路由；
+        // 等按通道号限定、且能证明不会误伤 compute 的版本再恢复。
+        NRed::singleton().setProp32("NRedVCNEventStampHooked", 0);
+        SYSLOG("VCN", "event machine waitForStamp left native (global path, no channel-scoped guard)");
+        return;
+    }
+
     const auto old = id == kextRadeonX5000.loadIndex;
     if (!old && id != x6000.loadIndex) { return; }
+    // 复位探针要把调用点折算成 kext 内偏移，这里记下两套 kext 各自的 slide。
+    if (old) { slideX5000 = slide; }
+    else { slideX6000 = slide; }
     if (!verifyKernelABI(patcher, id, slide, size, old)) {
         if (old) { has5000 = false; }
         else {
@@ -308,6 +911,30 @@ void VCN::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide
         ok           &= resolve(patcher, id, name, target, slide, size);
     }
     if (old) {
+        // 14.x 的 VCN 通道走 X5000 自己的信道实现；先探明哪些符号存在，供后续按真实名字挂钩。
+        static constexpr const char* probes[] = {
+            "__ZN27AMDRadeonX5000_AMDHWChannel14waitForHwStampEj",
+            "__ZN27AMDRadeonX5000_AMDHWChannel11waitForIdleEj",
+            "__ZN27AMDRadeonX5000_AMDHWChannel16timestampUpdatedEv",
+            "__ZN27AMDRadeonX5000_AMDHWChannel5resetEv",
+            "__ZN28AMDRadeonX5000_IAMDHWChannel14waitForHwStampEj",
+            "__ZN30AMDRadeonX5000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel",
+            "__ZN30AMDRadeonX5000_AMDVCN2HWEngine6isIdleEv",
+            "__ZN26AMDRadeonX5000_AMDHardware22signalGPUWorkSubmittedEv",
+            "__ZN41AMDRadeonX5000_AMDAccelChannel14waitForHwStampEj",
+            "__ZN41AMDRadeonX5000_AMDAccelChannel11waitForIdleEj",
+        };
+        UInt32 probeMask{0};
+        for (size_t i = 0; i < arrsize(probes); ++i) {
+            mach_vm_address_t addr{0};
+            addr = patcher.solveSymbol(id, probes[i], slide, size, true);
+            if (addr) {
+                probeMask |= (1U << i);
+                SYSLOG("VCN", "probe found: %s", probes[i]);
+            }
+            patcher.clearError();
+        }
+        NRed::singleton().setProp32("NRedVCNProbeMask", probeMask);
         ok &= resolve(patcher, id, "__ZN39AMDRadeonX5000_AMDAccelSharedUserClient5startEP9IOService", clientStart5000,
                       slide, size);
         ok &= resolve(patcher, id, "__ZN39AMDRadeonX5000_AMDAccelSharedUserClient4stopEP9IOService", clientStop5000,
@@ -327,6 +954,70 @@ void VCN::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide
         if (ok) {
             ok = patcher.routeMultiple(id, routes, arrsize(routes), slide, size);
             patcher.clearError();
+        }
+        // 先记录 X5000 VCN 引擎自己的通道，waitForHwStamp 只对白名单内的对象做重同步。
+        if (ok && resolve(patcher, id, "__ZN30AMDRadeonX5000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel",
+                          initHardwareX5000Original, slide, size)) {
+            resolve(patcher, id, "__ZN26AMDRadeonX5000_AMDHWEngine12getHWChannelE18_eAMD_HW_RING_TYPE",
+                    getHwChannelX5000, slide, size);
+            KernelPatcher::RouteRequest route{
+                "__ZN30AMDRadeonX5000_AMDVCN2HWEngine12initHardwareE21eAMDAccelVideoChannel",
+                initHardwareX5000, initHardwareX5000Original};
+            if (!patcher.routeMultiple(id, &route, 1, slide, size)) {
+                patcher.clearError();
+                SYSLOG("VCN", "X5000 initHardware hook failed");
+            }
+        }
+        // VCN0Dec 通道实际是 AMDRadeonX5000_AMDHWChannel 的实例（崩溃报告与 20:47 的
+        // "channel 12 VCN0Dec event timeout" 均来自 X5000），而 X6000 那套守卫挂不到它上面。
+        // 这里补齐 X5000 的 waitForHwStamp：超时后用原生 timestampUpdated 重同步硬件印章。
+        NRed::singleton().setProp32("NRedVCNX5000WaitHooked", 0);
+        if (ok && resolve(patcher, id, "__ZN27AMDRadeonX5000_AMDHWChannel14waitForHwStampEj",
+                          waitX5000Original, slide, size)) {
+            resolve(patcher, id, "__ZN27AMDRadeonX5000_AMDHWChannel16timestampUpdatedEv", tsUpdateX5000, slide,
+                    size);
+            resolve(patcher, id, "__ZN27AMDRadeonX5000_AMDHWChannel15checkForHwStampEj", checkHwStampX5000, slide,
+                    size);
+            KernelPatcher::RouteRequest route{"__ZN27AMDRadeonX5000_AMDHWChannel14waitForHwStampEj",
+                                              waitX5000Repair, waitX5000Original};
+            if (!patcher.routeMultiple(id, &route, 1, slide, size)) {
+                patcher.clearError();
+                SYSLOG("VCN", "X5000 waitForHwStamp hook failed");
+            }
+            else {
+                NRed::singleton().setProp32("NRedVCNX5000WaitHooked", 1);
+                SYSLOG("VCN", "X5000 waitForHwStamp hook installed");
+            }
+        }
+        // 解码 CB 的丢弃只在 X5000 这条实现上能看到：此前 skip-retire 只挂在 X6000 的同名函数上，
+        // 而 VCN0Dec 是 X5000 通道，等于一直在看一条没人走的路径。
+        NRed::singleton().setProp32("NRedVCNSkipRetireX5000", 0);
+        if (skipRetire && ok) {
+            bool subOk = resolve(patcher, id,
+                                 "__ZN27AMDRadeonX5000_AMDHWChannel19submitCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+                                 submitX5000Original, slide, size);
+            if (subOk) {
+                KernelPatcher::RouteRequest route{
+                    "__ZN27AMDRadeonX5000_AMDHWChannel19submitCommandBufferEP30AMD_SUBMIT_COMMAND_BUFFER_INFO",
+                    submitCommandBufferX5000, submitX5000Original};
+                subOk = patcher.routeMultiple(id, &route, 1, slide, size);
+                patcher.clearError();
+            }
+            NRed::singleton().setProp32("NRedVCNSkipRetireX5000", subOk ? 1 : 0);
+            SYSLOG("VCN", "X5000 submitCommandBuffer skip-retire=%u", subOk);
+        }
+        // VCN0Dec 实际是 X5000 的通道：复位发起点也在这套 kext 上，探测只挂这里。
+        if (ok && resetProbe) {
+            bool probed = resolve(patcher, id, "__ZN26AMDRadeonX5000_AMDHardware13resetHardwareEj",
+                                  resetHwX5000Original, slide, size);
+            if (probed) {
+                KernelPatcher::RouteRequest route{"__ZN26AMDRadeonX5000_AMDHardware13resetHardwareEj",
+                                                  resetHardwareX5000, resetHwX5000Original};
+                probed = patcher.routeMultiple(id, &route, 1, slide, size);
+                patcher.clearError();
+            }
+            NRed::singleton().setProp32("NRedVCNResetProbeX5000", probed ? 1 : 0);
+            SYSLOG("VCN", "X5000 resetHardware probe=%u", probed);
         }
         has5000 = ok;
         if (ok) {
