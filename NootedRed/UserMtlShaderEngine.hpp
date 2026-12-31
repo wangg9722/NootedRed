@@ -51,7 +51,12 @@ namespace UserMtlShaderEngine
             {0x164C, 1, 3, "Renoir"},
             {0x1636, 1, 3, "Renoir"},
             {0x15E7, 1, 3, "Green Sardine"},
-            {0x1638, 1, 3, "Renoir / Green Sardine"},
+            // Renoir / Green Sardine / Barcelo / Cezanne (0x1638) are all the same GC IP (gfx90c):
+            // one shader engine, two shader arrays, four CUs each, eight CUs total. The engine count is
+            // a property of that IP block, not of the CPU generation, so Cezanne stays at one engine.
+            // Verify the value on real silicon through the NRedHwSE runtime property (probe below in
+            // AMDGFX9DCNDisplay::init reads GB_ADDR_CONFIG's NUM_SE field).
+            {0x1638, 1, 3, "Cezanne"},
         };
 
         // `movl $4, 0x78(%rdi)` -> the model's shader-engine count.
@@ -90,9 +95,11 @@ namespace UserMtlShaderEngine
             return nullptr;
         }
 
-        inline bool pageMatches(const UInt8* const bytes)
+        // 长度必须由调用方给：cs_validate_page 约定单页 4KiB，但不能靠猜。
+        inline bool pageMatches(const UInt8* const bytes, const UInt32 length)
         {
-            for (UInt32 offset = 0; offset + sizeof(kContext) <= kPageSize; offset++) {
+            if (bytes == nullptr || length < sizeof(kContext)) { return false; }
+            for (UInt32 offset = 0; offset + sizeof(kContext) <= length; offset++) {
                 bool matches = true;
                 for (UInt32 index = 0; index < sizeof(kContext); index++) {
                     if ((bytes[offset + index] & kMask[index]) != (kContext[index] & kMask[index])) {
@@ -115,19 +122,20 @@ namespace UserMtlShaderEngine
             return shared;
         }
 
-        void patchPage(const void* const data, const void* const vnode)
+        void patchPage(const void* const data, const UInt32 length, const void* const vnode)
         {
             if (topology == nullptr || targetSE == 0 || data == nullptr || vnode == nullptr) { return; }
+            if (length < 7) { return; }
             if (!isSharedCache(vnode)) { return; }
 
             const auto* const bytes = static_cast<const UInt8*>(data);
-            if (!pageMatches(bytes)) { return; }
+            if (!pageMatches(bytes, length)) { return; }
 
-            pageHits++;
+            __atomic_fetch_add(&pageHits, 1U, __ATOMIC_RELAXED);
 
             UInt32 seen    = 0;
             UInt32 pending = 0;
-            for (UInt32 offset = 0; offset + 7 <= kPageSize; offset++) {
+            for (UInt32 offset = 0; offset + 7 <= length; offset++) {
                 if (memcmp(bytes + offset, kSitePrefix, sizeof(kSitePrefix)) != 0) { continue; }
                 if (bytes[offset + 4] != 0 || bytes[offset + 5] != 0 || bytes[offset + 6] != 0) { continue; }
                 seen++;
@@ -140,7 +148,7 @@ namespace UserMtlShaderEngine
                 return;
             }
             if (seen != expectedSites) {
-                siteMismatch++;
+                __atomic_fetch_add(&siteMismatch, 1U, __ATOMIC_RELAXED);
                 NRed::singleton().setProp32("NRedMTLSE_state", 4);
                 NRed::singleton().setProp32("NRedMTLSE_sites", seen);
                 SYSLOG("MTLSE", "%s: expected %u SE sites, found %u; refusing to patch", topology->name,
@@ -155,7 +163,7 @@ namespace UserMtlShaderEngine
             }
 
             if (MachInfo::setKernelWriting(true, KernelPatcher::kernelWriteLock) != KERN_SUCCESS) {
-                if (writeFailures++ == 0) {
+                if (__atomic_fetch_add(&writeFailures, 1U, __ATOMIC_ACQ_REL) == 0) {
                     NRed::singleton().setProp32("NRedMTLSE_state", 5);
                     SYSLOG("MTLSE", "Failed to disable kernel write protection");
                 }
@@ -163,7 +171,7 @@ namespace UserMtlShaderEngine
             }
 
             UInt32 replaced = 0;
-            for (UInt32 offset = 0; offset + 7 <= kPageSize; offset++) {
+            for (UInt32 offset = 0; offset + 7 <= length; offset++) {
                 if (memcmp(bytes + offset, kSitePrefix, sizeof(kSitePrefix)) != 0) { continue; }
                 if (bytes[offset + 4] != 0 || bytes[offset + 5] != 0 || bytes[offset + 6] != 0) { continue; }
                 if (bytes[offset + 3] == targetSE) { continue; }
@@ -174,12 +182,15 @@ namespace UserMtlShaderEngine
             MachInfo::setKernelWriting(false, KernelPatcher::kernelWriteLock);
 
             if (replaced != 0) {
-                if (pageHits > 1) { repatchCount++; }
+                if (__atomic_load_n(&pageHits, __ATOMIC_ACQUIRE) > 1) {
+                    __atomic_fetch_add(&repatchCount, 1U, __ATOMIC_RELAXED);
+                }
                 NRed::singleton().setProp32("NRedMTLHwInfoApplied", seen);
                 NRed::singleton().setProp32("NRedMTLSE_sites", seen);
                 NRed::singleton().setProp32("NRedMTLSE_patchedNow", replaced);
-                NRed::singleton().setProp32("NRedMTLSE_pageHits", pageHits);
-                NRed::singleton().setProp32("NRedMTLSE_repatch", repatchCount);
+                NRed::singleton().setProp32("NRedMTLSE_pageHits", __atomic_load_n(&pageHits, __ATOMIC_ACQUIRE));
+                NRed::singleton().setProp32("NRedMTLSE_repatch",
+                                            __atomic_load_n(&repatchCount, __ATOMIC_ACQUIRE));
                 NRed::singleton().setProp32("NRedMTLSE_state", 1);
                 SYSLOG("MTLSE", "%s: patched %u site(s) to SE=%u (page hit %u)", topology->name, replaced,
                        targetSE, pageHits);
@@ -192,7 +203,8 @@ namespace UserMtlShaderEngine
             FunctionCast(wrapCsValidatePage, orgCsValidatePage)(vnode, pager, pageOffset, data, validated, tainted,
                                                                 nx);
             // A rejected page must never be turned into a valid looking one.
-            if (validated != nullptr && *validated != 0) { patchPage(data, vnode); }
+            // cs_validate_page 每次校验一页（4KiB），长度按此契约传入。
+            if (validated != nullptr && *validated != 0) { patchPage(data, kPageSize, vnode); }
         }
 
         boolean_t wrapCsValidateRange(void* const vnode, void* const pager, const UInt64 pageOffset,
@@ -203,8 +215,10 @@ namespace UserMtlShaderEngine
             if (result == 0 || data == nullptr || topology == nullptr) { return result; }
 
             const auto* const bytes = static_cast<const UInt8*>(data);
-            for (UInt64 offset = 0; offset + kPageSize <= dataSize; offset += kPageSize) {
-                patchPage(bytes + offset, vnode);
+            for (UInt64 offset = 0; offset < dataSize; offset += kPageSize) {
+                const UInt64 remaining = dataSize - offset;
+                const auto   chunk     = remaining < kPageSize ? static_cast<UInt32>(remaining) : kPageSize;
+                patchPage(bytes + offset, chunk, vnode);
             }
 
             return result;
@@ -213,10 +227,11 @@ namespace UserMtlShaderEngine
 
     inline void init()
     {
-        if (PE_parse_boot_argn(kBootArgOff, nullptr, 0)) {
+        // 与项目其它开关一致用 checkKernelArgument，不传空缓冲区给 PE_parse_boot_argn。
+        if (checkKernelArgument(kBootArgOff)) {
             enabled = false;
         }
-        else if (PE_parse_boot_argn(kBootArgOn, nullptr, 0)) {
+        else if (checkKernelArgument(kBootArgOn)) {
             enabled = true;
         }
     }

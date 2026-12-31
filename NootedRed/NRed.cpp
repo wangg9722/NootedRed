@@ -234,8 +234,11 @@ void NRed::publishGLBundleName()
         it->release();
     }
 
-    OSString* cur = OSDynamicCast(OSString, this->iGPU->getProperty("IOGLBundleName"));
+    // Release 下 DBGLOG 被编译成空语句，这里若直接取属性会变成"只写不读"的死存储
+    // （clang analyzer: Value stored to 'cur' is never read）。
+    const auto* cur = OSDynamicCast(OSString, this->iGPU->getProperty("IOGLBundleName"));
     DBGLOG("NRed", "GLMetal: provider=%s accelerators=%zu", cur != nullptr ? cur->getCStringNoCopy() : "?", hits);
+    (void)cur;
     this->setProp32("NRedGLMetalApplied", static_cast<UInt32>(hits));
 }
 
@@ -284,7 +287,8 @@ static UInt32 nredComputeRefreshFixed(IOFramebuffer* const self)
         const UInt32 hz = clock / count;
         if (hz >= 20 && hz <= 240) { return hz << 16; }
     }
-    return 60U << 16;
+    // 算不出来就返回 0（= 不知道）：宁可保持原生值，也不用写死的 60Hz 谎报。
+    return 0;
 }
 
 static IOReturn wrapGetInformationForDisplayMode(IOFramebuffer* const self, const IODisplayModeID mode,
@@ -292,16 +296,22 @@ static IOReturn wrapGetInformationForDisplayMode(IOFramebuffer* const self, cons
 {
     const IOReturn ret = FunctionCast(wrapGetInformationForDisplayMode, origGetInfoForMode)(self, mode, info);
     if (ret == kIOReturnSuccess && info != nullptr && info->refreshRate == 0) {
-        info->refreshRate = nredComputeRefreshFixed(self);
-        if (!gModeRefreshReported) {
-            gModeRefreshReported = true;
-            NRed::singleton().setProp32("NRedModeRefreshFixed", 1);
+        const UInt32 fixed = nredComputeRefreshFixed(self);
+        if (fixed != 0) {
+            info->refreshRate = fixed;
+            if (!gModeRefreshReported) {
+                gModeRefreshReported = true;
+                NRed::singleton().setProp32("NRedModeRefreshFixed", 1);
+            }
         }
     }
     return ret;
 }
 
-static IOReturn wrapGetTimingInfoForDisplayMode(IOFramebuffer* const self, const IODisplayModeID mode, IOTimingInformation* const info)
+// 这条 hook 只修 pixelClock == 0（CoreDisplay 据此算不出时序）；算出的 hz 仅作为
+// NRedModeTimingFixed 观测属性，不改写 info 的其它字段。
+static IOReturn wrapGetTimingInfoForDisplayMode(IOFramebuffer* const self, const IODisplayModeID mode,
+                                               IOTimingInformation* const info)
 {
     const IOReturn ret = FunctionCast(wrapGetTimingInfoForDisplayMode, origGetTimingInfo)(self, mode, info);
     if (ret == kIOReturnSuccess && info != nullptr && (info->flags & kIODetailedTimingValid) != 0) {
@@ -341,25 +351,34 @@ void NRed::patchDisplayModeRefresh(KernelPatcher& patcher, const size_t id, cons
         "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer27getTimingInfoForDisplayModeEiP19IOTimingInformation",
     };
 
+    // 这个函数在每个 kext 回调里都会被调用，而两个符号只存在于 X6000 framebuffer kext。
+    // 其它 kext 上查找失败是正常事件，必须 clearError()，否则会把错误态留给同一 kext
+    // 后续的 patch（本项目其它失败路由都紧跟 clearError）。
     bool hooked = false;
-    for (const auto sym : infoSyms) {
-        KernelPatcher::RouteRequest request{sym, wrapGetInformationForDisplayMode, origGetInfoForMode};
-        if (patcher.routeMultiple(id, &request, 1, slide, size)) {
-            this->setProp32("NRedModeRefreshHook", 1);
-            hooked = true;
-            break;
+    if (origGetInfoForMode == 0) {
+        for (const auto sym : infoSyms) {
+            KernelPatcher::RouteRequest request{sym, wrapGetInformationForDisplayMode, origGetInfoForMode};
+            if (patcher.routeMultiple(id, &request, 1, slide, size)) {
+                this->setProp32("NRedModeRefreshHook", 1);
+                hooked = true;
+                break;
+            }
+            patcher.clearError();
         }
     }
-    for (const auto sym : timingSyms) {
-        KernelPatcher::RouteRequest request{sym, wrapGetTimingInfoForDisplayMode, origGetTimingInfo};
-        if (patcher.routeMultiple(id, &request, 1, slide, size)) {
-            this->setProp32("NRedModeTimingHook", 1);
-            hooked = true;
-            break;
+    if (origGetTimingInfo == 0) {
+        for (const auto sym : timingSyms) {
+            KernelPatcher::RouteRequest request{sym, wrapGetTimingInfoForDisplayMode, origGetTimingInfo};
+            if (patcher.routeMultiple(id, &request, 1, slide, size)) {
+                this->setProp32("NRedModeTimingHook", 1);
+                hooked = true;
+                break;
+            }
+            patcher.clearError();
         }
     }
     if (hooked) {
         SYSLOG("NRed", "mode refresh: eDP refreshRate fix installed");
     }
-    // 其他 kext 上找不到该符号属正常，静默跳过。
+    // 其他 kext 上找不到该符号属正常，已清错后静默跳过。
 }

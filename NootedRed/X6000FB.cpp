@@ -189,13 +189,71 @@ static X6000FB moduleInstance;
 
 X6000FB& X6000FB::singleton() { return moduleInstance; }
 
+// 诊断用：记录 WindowServer/CoreDisplay 对 framebuffer 的属性请求（IOSelect 4CC），
+// 用于判断"局部提交/局部刷新"能力是在哪一层被拒绝的。
+// 默认不安装，调试时用 -NRedFbAttrProbe 打开；收集满 48 个不同属性后不再有任何开销。
+static mach_vm_address_t gOrgAmdFbSetAttribute{0};
+
+static IOReturn wrapAmdFbSetAttribute(IOService* const self, const UInt32 attribute, const uintptr_t value)
+{
+    const IOReturn ret = FunctionCast(wrapAmdFbSetAttribute, gOrgAmdFbSetAttribute)(self, attribute, value);
+
+    static UInt32 seen[48];
+    static UInt32 nSeen{0};
+    static UInt32 pairs[96];
+    static UInt32 nPairs{0};
+
+    // setAttribute 会被多个进程并发调用：用原子占位，避免 attribute/ret 配对错位或越界。
+    const UInt32 seenCount = __atomic_load_n(&nSeen, __ATOMIC_ACQUIRE);
+    if (seenCount >= arrsize(seen)) { return ret; }
+
+    bool known = false;
+    for (UInt32 i = 0; i < seenCount && i < arrsize(seen); i++) {
+        if (__atomic_load_n(&seen[i], __ATOMIC_ACQUIRE) == attribute) {
+            known = true;
+            break;
+        }
+    }
+    if (known) { return ret; }
+
+    const UInt32 seenSlot = __atomic_fetch_add(&nSeen, 1U, __ATOMIC_ACQ_REL);
+    if (seenSlot >= arrsize(seen)) { return ret; }
+    __atomic_store_n(&seen[seenSlot], attribute, __ATOMIC_RELEASE);
+
+    const UInt32 pairSlot = __atomic_fetch_add(&nPairs, 2U, __ATOMIC_ACQ_REL);
+    if (pairSlot + 1 >= arrsize(pairs)) { return ret; }
+    __atomic_store_n(&pairs[pairSlot], attribute, __ATOMIC_RELEASE);
+    __atomic_store_n(&pairs[pairSlot + 1], static_cast<UInt32>(ret), __ATOMIC_RELEASE);
+
+    char fourcc[5] = { static_cast<char>(attribute >> 24), static_cast<char>(attribute >> 16),
+                       static_cast<char>(attribute >> 8), static_cast<char>(attribute), 0 };
+    for (int i = 0; i < 4; i++) {
+        if (fourcc[i] < 32 || fourcc[i] > 126) { fourcc[i] = '.'; }
+    }
+    // 发布长度取原子读，避免把其它线程写了一半的槽位一起交出去。
+    const UInt32 published = __atomic_load_n(&nPairs, __ATOMIC_ACQUIRE);
+    const UInt32 publishLen = published < arrsize(pairs) ? published : static_cast<UInt32>(arrsize(pairs));
+    if (auto* d = OSData::withBytes(pairs, sizeof(UInt32) * publishLen)) {
+        self->setProperty("NRedFbAttrLog", d);
+        d->release();
+    }
+    IOLog("NRed fbAttr 0x%08X '%s' value=0x%llX ret=0x%X\n", attribute, fourcc,
+          static_cast<unsigned long long>(value), ret);
+    return ret;
+}
+
 void X6000FB::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size)
 {
     if (kextIOGraphicsFamily.loadIndex == id) {
         KernelPatcher::RouteRequest request{"__ZN21AppleBacklightDisplay5startEP9IOService", wrapDisplayStart,
                                             this->orgDisplayStart};
         if (!patcher.routeMultiple(id, &request, 1, slide, size)) {
-            kprintf("NRed: failed to route AppleBacklightDisplay start\n");
+            patcher.clearError();
+            NRed::singleton().setProp32("NRedDisplayStartHook", 0);
+            SYSLOG("X6000FB", "failed to route AppleBacklightDisplay::start");
+        }
+        else {
+            NRed::singleton().setProp32("NRedDisplayStartHook", 1);
         }
         return;
     }
@@ -348,6 +406,23 @@ void X6000FB::processKext(KernelPatcher& patcher, size_t id, mach_vm_address_t s
     PANIC_COND(!patch.apply(patcher, slide, size), "X6000FB", "Failed to apply populateDeviceInfo patch");
 
     if (NRed::singleton().getAttributes().isRenoir()) {
+        {
+            KernelPatcher::RouteRequest attrReq{
+                "__ZN35AMDRadeonX6000_AmdRadeonFramebuffer12setAttributeEjm", wrapAmdFbSetAttribute,
+                gOrgAmdFbSetAttribute};
+            if (!checkKernelArgument("-NRedFbAttrProbe")) {
+                NRed::singleton().setProp32("NRedAttrProbe", 0);   // 0 = 默认关闭
+            }
+            else if (patcher.routeMultiple(id, &attrReq, 1, slide, size)) {
+                NRed::singleton().setProp32("NRedAttrProbe", 1);
+                IOLog("NRed setAttribute probe routed\n");
+            }
+            else {
+                NRed::singleton().setProp32("NRedAttrProbe", 2);
+                IOLog("NRed setAttribute probe route failed\n");
+                patcher.clearError();
+            }
+        }
         const PenguinWizardry::MaskedLookupPatch patch{&kextRadeonX6000Framebuffer, kInitializeDmcubServices1Original,
                                                        kInitializeDmcubServices1Patched, 1};
         PANIC_COND(!patch.apply(patcher, slide, size), "X6000FB",
@@ -651,6 +726,11 @@ IOReturn X6000FB::wrapFramebufferStart(IOService* const self, IOService* const p
     }
 
     const UInt8* ob = static_cast<const UInt8*>(own->getBytesNoCopy());
+    if (ob == nullptr) {
+        auto* s = OSString::withCString("fb-no-edid-bytes");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+        return r;
+    }
     char key[64];
     for (int i = 0; i < 10; ++i) {
         snprintf(key, sizeof(key), "AAPL%02d,override-no-connect", i);
@@ -686,9 +766,8 @@ IOReturn X6000FB::wrapDisplayStart(IOService* const self, IOService* const provi
 
     // 只 hook 了 AppleBacklightDisplay（内屏），外屏 AppleDisplay 不走这里
     IOService* pci = nullptr;
-    for (IOService* cur = provider; cur != nullptr; cur = cur->getProvider()) {
-        if (pci == nullptr) { pci = OSDynamicCast(IOPCIDevice, cur); }
-        if (pci != nullptr) { break; }
+    for (IOService* cur = provider; cur != nullptr && pci == nullptr; cur = cur->getProvider()) {
+        pci = OSDynamicCast(IOPCIDevice, cur);
     }
     if (pci == nullptr) {
         auto* s = OSString::withCString("disp-no-pci");
@@ -700,6 +779,10 @@ IOReturn X6000FB::wrapDisplayStart(IOService* const self, IOService* const provi
     auto* own = OSDynamicCast(OSData, self->getProperty("IODisplayEDID"));
     const UInt8* ob = (own != nullptr && own->getLength() >= 12)
                       ? static_cast<const UInt8*>(own->getBytesNoCopy()) : nullptr;
+    if (ob == nullptr) {
+        auto* s = OSString::withCString("disp-no-own-edid");
+        if (s != nullptr) { self->setProperty("NRedEDIDStage", s); s->release(); }
+    }
 
     char key[64];
     OSData* hit = nullptr;

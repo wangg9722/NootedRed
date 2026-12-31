@@ -563,14 +563,18 @@ void UserSurfaceSync::init(KernelPatcher& patcher)
 {
     legacyProfile   = UserLegacyData::metal(currentKernelVersion().major());
     renderRequested = false;
-    // -NRedNoSubmitGuard 只关提交守卫，保留显示修复（门与设备设置改写）。
-    submitGuard     = checkKernelArgument("-NRedDisplayFix") && !checkKernelArgument("-NRedNoSubmitGuard");
-    legacyBlend = renderRequested = submitGuard;
+    // 三个子功能必须各自独立：此前 legacyBlend / computeScratch / srdShared 全挂在 submitGuard 上，
+    // 一个 -NRedNoSubmitGuard 会把"门"和"scratch"一起关掉（2026-12-21 实测：打开 Chrome 明显卡顿），
+    // 既做不了单变量 A/B，也让这里的注释与实现长期不符。
+    const bool displayFix = checkKernelArgument("-NRedDisplayFix");
+    submitGuard     = displayFix && !checkKernelArgument("-NRedNoSubmitGuard");
+    legacyBlend     = displayFix && !checkKernelArgument("-NRedNoLegacyBlend");
     // scratch/srdShared 用的是 26.0 时代的机器码形状，在 26.7.x 上语义已变，因此默认关闭，
-    // 只有显式 -NRedScratch 才启用；-NRedDisplayFix 只负责门（LegacyBlend）与 SubmitGuard。
+    // 只有显式 -NRedScratch 才启用。
     const bool scratchRequested = checkKernelArgument("-NRedScratch");
-    computeScratch = srdShared = submitGuard && currentKernelVersion().majorMatches(MACOS_26)
-                                && scratchRequested;
+    computeScratch = srdShared = displayFix && currentKernelVersion().majorMatches(MACOS_26) && scratchRequested
+                                && !checkKernelArgument("-NRedNoComputeScratch");
+    renderRequested = submitGuard || legacyBlend;
     NRed::singleton().setProp32("NRedDisplayFixVersion", 2);
     NRed::singleton().setProp32("NRedSubmitGuardVersion", 1);
     NRed::singleton().setProp32("NRedSubmitGuardRevision", 6);

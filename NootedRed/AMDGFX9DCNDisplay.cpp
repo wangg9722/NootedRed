@@ -6,6 +6,7 @@
 
 #include <AMDGFX9DCNDisplay.hpp>
 #include <GPUDriversAMD/Accel/HWAlignManager.hpp>
+#include <NRed.hpp>
 #include <GPUDriversAMD/Accel/HWDisplay.hpp>
 #include <GPUDriversAMD/AddrLib.hpp>
 #include <GPUDriversAMD/FB/Attributes.hpp>
@@ -208,6 +209,30 @@ bool AMDRadeonX5000_AMDGFX9DCNDisplay::init(AMDRadeonX5000_AMDHWDisplay* const _
     self->isDCN() = true;
 
     self->initDCNRegOffs();
+
+    // Hardware topology probe. `GB_ADDR_CONFIG` is read from the GPU by the driver itself and cached in
+    // the HW info record, so this is the silicon's own answer, not ours: NUM_SE is a power-of-two
+    // exponent (0 = 1 engine, 1 = 2 engines, 2 = 4 engines) and NUM_PIPES is a zero-based count.
+    // Published for cross-machine comparison against the MTLSE table; it drives no behaviour.
+    auto* const iface      = self->getHWInterface();
+    const auto  addrConfig = iface->getAddrConfig();
+    NRed::singleton().setProp32("NRedHwAddrConfig", addrConfig);
+    NRed::singleton().setProp32("NRedHwPipes", GET_GB_ADDR_CONFIG_NUM_PIPES(addrConfig) + 1);
+    NRed::singleton().setProp32("NRedHwSE", 1U << GET_GB_ADDR_CONFIG_NUM_SE(addrConfig));
+    SYSLOG("GFX9DCNDisplay", "hw topology: addr_config=0x%X pipes=%u shader_engines=%u", addrConfig,
+           GET_GB_ADDR_CONFIG_NUM_PIPES(addrConfig) + 1, 1U << GET_GB_ADDR_CONFIG_NUM_SE(addrConfig));
+
+    // 定位用 dump：26.7.3 Renoir 上 +0xA0 读出来是 0，说明该字段在 APU 路径上没被填。
+    // 一次性把 0x90..0xAC 的原始 dword 打出来，用来在真机上找出真正存放 GB_ADDR_CONFIG 的偏移。
+    // 只读、只发布属性，不参与任何功能判断；定位完成后这段可以删掉。
+    if (const auto hwInfo = iface->getHWInfo(); hwInfo != nullptr) {
+        const auto* const words = static_cast<const UInt32*>(hwInfo);
+        for (UInt32 offset = 0x90; offset <= 0xAC; offset += 4) {
+            char key[24];
+            snprintf(key, sizeof(key), "NRedHwInfo_%02X", offset);
+            NRed::singleton().setProp32(key, words[offset / sizeof(UInt32)]);
+        }
+    }
 
     return true;
 }
