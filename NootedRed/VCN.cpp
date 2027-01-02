@@ -64,9 +64,12 @@ namespace
     // 印章等待观测开关（默认开，只统计不改语义）：-NRedNoVCNStormGuard 关掉。
     bool                    stampObserver{true};
     UInt32                  stampTimeouts{0};
-    // 滞后救援开关（默认关）：-NRedVCNRetireRescue 打开。只在原生已超时且落后很小时推进印章。
+    // 印章补齐开关（默认关）：-NRedVCNRetireRescue 打开。与 -NRedVCNStallWatch 任一开启即启用
+    // repairStamp（优先抄 +0xC0 硬件已完成值，硬件没前进时按 submitted 兜底，兜底落后量 ≤ kMaxRescueLag）。
     bool                    retireRescue{false};
     UInt32                  retireRescues{0};
+    // 硬件印章领先驱动记账的次数（2027-01-02 的真因形态，单独计数便于回归确认）。
+    UInt32                  hwStampAhead{0};
     // 提交侧卡死看门狗（-NRedVCNStallWatch）：2026-12-22 20:17 部署的"等待层救援"跑了 4 天一次都没触发
     // （NRedVCNStampTimeouts 恒为 0），而同期 VCN0Dec 被复位 25 次 —— 说明 waitForHwStamp 根本不超时，
     // 判 FenceNotRetired 并 restart_channel 的是上层事件机的 waitForStamp，救援挂错了层。
@@ -78,6 +81,9 @@ namespace
     // 允许救援的最大落后量。2026-12-22 13:00 的 VCN0Dec 实测 Completed 0x09d7 / Submitted 0x09d9，
     // 落后 2；落后超过这个量说明不是丢完成写回，而是环真的没在跑，必须交回驱动复位。
     constexpr UInt32        kMaxRescueLag{8};
+    // 硬件印章能领先驱动记账的量。2027-01-02 实测驱动 completed 停在 0x1077e，硬件 read 已到 0x10800，
+    // 差 0x82；给到 0x1000 的余量足够覆盖正常积压，又能挡住字段语义漂移时抄进来的垃圾值。
+    constexpr UInt32        kMaxHwAhead{0x1000};
     // 超时统计按通道各算一份，避免一条挂住的 VCN 通道把别的通道数据搅在一起。
     // [arrsize(vcnChannels)] 是未登记通道的兜底槽。
     struct StampSlot
@@ -322,8 +328,9 @@ namespace
     bool isVcnChannel(const void* self) { return isVcnEngineChannel(self) || isVcnChannelByIndex(self); }
 
     // 硬件完成印章：+0xC0 指向硬件写回的完成值（timestampUpdated @0x436ad7c 正是读它
-    // 得到 completed），+0x80 是 submitted。两者只读；这条路径不允许把未完成的活标成完成，
-    // 所以除了超时统计之外不对它们做任何改写。
+    // 得到 completed），+0x80 是 submitted。两者本身只读；能写的只有驱动自己的记账 +0x84，
+    // 且只在原生等待已失败、请求的印章确实卡住时，把 +0xC0 已经写下的硬件值补进 +0x84
+    // （见 repairStamp）——不伪造完成，只同步硬件真值。
 
     bool initHardware(void* self, UInt32 channel)
     {
@@ -448,33 +455,71 @@ namespace
         }
     }
 
-    // ---- 滞后救援（-NRedVCNRetireRescue，默认关）----
+    // ---- 印章补齐（-NRedVCNRetireRescue / -NRedVCNStallWatch 任一开启即生效）----
     // 2026-12-22 13:00:57 的复位报告由驱动自己 dump 了全部通道时间戳，只有解码通道落后：
     //   [12] VCN0Dec  CompletedTS 0x000009d7  SubmittedTS 0x000009d9   （差 2）
     //   其余 20 个通道（GFX/SDMA0/computeUQ0-7/VCN0Enc/VCN0EncLLQ/VMPT）Completed==Submitted。
     // 一个解码 CB 是毫秒级的活，原生等满超时后仍差 2，只能是最后两个 CB 的完成写回丢了，
     // 通道不会自己退休，上层事件机随即判 FenceNotRetired 并 restart_channel。
     // 与 2026-12-21 00:53 那次风暴的区别：那两次是"只改返回值"（重同步 return 1 / 隔离窗口放行），
-    // 通道与硬件印章一动不动，事件机侧照样等不到，于是每 20 秒一轮复位。这里改成写实值：
-    // 通道 completed 与 +0xC0 指向的硬件印章都推进到同一个 submitted，两层看到一致状态。
-    bool rescueLaggingStamp(void* self, UInt32 stamp)
+    // 通道与硬件印章一动不动，事件机侧照样等不到，于是每 20 秒一轮复位。这里只写驱动自己的
+    // 记账（+0x84），且优先抄 +0xC0 指向的硬件已完成值；硬件印章本身只读，绝不代它宣布完成。
+    // 判据只用通道状态，不看函数返回值：2027-01-02 的现场证明原生 waitForHwStamp 失败时返回的是
+    // IOReturn 错误码（ret 0xe00002e9），而此前这里按"非 0 = 成功"处理，于是每次真卡死都被第一行
+    // 直接放行，超时计数与救援一次都没跑过（NRedVCNStampTimeouts / RetireRescues 恒不存在）。
+    // 现在改成问"请求的印章到底退了没有"，与返回值语义无关。
+    bool stampStalled(void* self, UInt32 stamp)
     {
-        if (!retireRescue || self == nullptr || !isVcnEngineChannel(self)) { return false; }
+        if (self == nullptr || !isVcnChannel(self)) { return false; }
+        const UInt32 completed =
+            __atomic_load_n(reinterpret_cast<const UInt32*>(static_cast<const UInt8*>(self) + 0x84), __ATOMIC_ACQUIRE);
+        return static_cast<SInt32>(stamp - completed) > 0;
+    }
+
+    // 把驱动缓存的完成值（+0x84）补到硬件已经写回的位置。
+    // 首选硬件印章（+0xC0 指向硬件写回的完成值）：它不是"我们宣布完成"，而是硬件自己已经写下的
+    // 真值，只是驱动记账没同步过来 —— 2027-01-02 现场即 completed 0x1077e / 硬件 read 0x10800 /
+    // 请求的 0x10780 早已被硬件越过，仍然每 2 秒报 not expired 并 restart_channel。
+    // 兜底仍是旧的 submitted 补齐（仅当硬件印章也没前进时），保留已验证过的极端形态。
+    // +0xC0 指向的是硬件拥有的写回位，这里只读，绝不回写。
+    bool repairStamp(void* self, UInt32 stamp)
+    {
+        if (!(stallWatch || retireRescue) || self == nullptr || !isVcnChannel(self)) { return false; }
         auto* const  base      = static_cast<UInt8*>(self);
         const UInt32 submitted = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x80), __ATOMIC_ACQUIRE);
         const UInt32 completed = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x84), __ATOMIC_ACQUIRE);
-        const UInt32 lag       = submitted - completed;
-        if (lag == 0 || lag > kMaxRescueLag) { return false; }
+
+        UInt32 target = completed;
+        UInt32 hw     = 0xFFFFFFFFU;
+        bool   fromHw = false;
         auto* const stampPtr = *reinterpret_cast<volatile UInt32* const*>(base + 0xC0);
         if (stampPtr != nullptr && reinterpret_cast<UInt64>(stampPtr) >= 0xFFFFFF8000000000ULL) {
-            __atomic_store_n(stampPtr, submitted, __ATOMIC_RELEASE);
+            hw                = __atomic_load_n(stampPtr, __ATOMIC_ACQUIRE);
+            const UInt32 gap  = hw - completed;
+            if (static_cast<SInt32>(gap) > 0 && gap <= kMaxHwAhead) {
+                target = hw;
+                fromHw = true;
+            }
         }
-        __atomic_store_n(reinterpret_cast<volatile UInt32*>(base + 0x84), submitted, __ATOMIC_RELEASE);
+        if (!fromHw) {
+            const UInt32 lag = submitted - completed;
+            if (lag == 0 || lag > kMaxRescueLag) { return false; }
+            target = submitted;
+        }
+        if (target == completed) { return false; }
+
+        __atomic_store_n(reinterpret_cast<volatile UInt32*>(base + 0x84), target, __ATOMIC_RELEASE);
         const auto count = __atomic_fetch_add(&retireRescues, 1U, __ATOMIC_RELAXED) + 1;
         NRed::singleton().setProp32("NRedVCNRetireRescues", count);
+        NRed::singleton().setProp32("NRedVCNRepairStamp", target);
+        if (fromHw) {
+            const auto hwCount = __atomic_fetch_add(&hwStampAhead, 1U, __ATOMIC_RELAXED) + 1;
+            NRed::singleton().setProp32("NRedVCNHwStampAhead", hwCount);
+        }
         if (count <= 8 || (count & 0x3FU) == 0) {
-            SYSLOG("VCN", "retire rescue: stamp 0x%X completed 0x%X -> 0x%X lag %u count %u", stamp, completed,
-                   submitted, lag, count);
+            // stamp 为 0 表示调用方是提交侧看门狗，没有等待中的印章；hw 未读到有效值时 hwValid=0。
+            SYSLOG("VCN", "stamp repair(%s): completed 0x%X -> 0x%X hwValid %u hw 0x%X submitted 0x%X req 0x%X count %u",
+                   stamp != 0 ? "wait" : "submit", completed, target, fromHw ? 1 : 0, hw, submitted, stamp, count);
         }
         return true;
     }
@@ -482,13 +527,14 @@ namespace
     // ---- 提交侧卡死看门狗（-NRedVCNStallWatch，默认关）----
     // 事实链：2026-12-22 20:17 换上"等待层救援"后连续运行 4 天，期间 VCN0Dec 被复位 25 次
     // （12-22 20:07 一波 25 次、12-26 13:37 起又涨到 25），但 NRedVCNStampTimeouts 与
-    // NRedVCNRetireRescues 一次都没出现 —— waitForHwStamp 从未超时，救援代码根本没被执行。
-    // 复位是由上层事件机 waitForStamp 判 FenceNotRetired 触发的，所以判定必须前移到提交路径：
-    // 解码 CB 是毫秒级的活，completed 连续 2 秒不动而 submitted 还在前面，就是完成写回丢了。
+    // NRedVCNRetireRescues 一次都没出现 —— 那条救援因返回值语义取反而从未执行。
+    // 2027-01-02 又补上后半段：楔死时应用阻塞在 fence 上不再提交，本看门狗被饿死
+    // （NRedVCNStallWatchCalls 定在 69632 不动），所以主判据已移到 waitForHwStamp 内部
+    // （见 waitX5000Repair / stormGuardWait）。这里保留为提交侧的兜底，与等待侧共用 repairStamp。
     void stallWatchdog(void* self)
     {
         if (!stallWatch || self == nullptr || !isVcnChannel(self)) { return; }
-        // 进入判定的次数单独计数（含 VCN 判定命中的通道），第一次就写属性，便于重启后立刻确认路径是的。
+        // 进入判定的次数单独计数（含 VCN 判定命中的通道），第一次就写属性，便于重启后立刻确认路径是否命中。
         const auto calls = __atomic_fetch_add(&stallWatchCalls, 1U, __ATOMIC_RELAXED) + 1;
         if (calls <= 1 || (calls & 0x1FFU) == 0) { NRed::singleton().setProp32("NRedVCNStallWatchCalls", calls); }
 
@@ -512,19 +558,17 @@ namespace
         if (slot.lastAdvanceNs == 0) { slot.lastAdvanceNs = nowNs; return; }
         if (nowNs - slot.lastAdvanceNs < kStallNanos) { return; }
 
-        auto* const stamp = *reinterpret_cast<volatile UInt32* const*>(base + 0xC0);
-        if (stamp != nullptr && reinterpret_cast<UInt64>(stamp) >= 0xFFFFFF8000000000ULL) {
-            __atomic_store_n(stamp, submitted, __ATOMIC_RELEASE);
-        }
-        __atomic_store_n(reinterpret_cast<volatile UInt32*>(base + 0x84), submitted, __ATOMIC_RELEASE);
-        slot.lastCompleted = submitted;
+        // 到这里即"completed 连续 kStallNanos 没前进、submitted 还在前面"，交给统一的补齐逻辑：
+        // 优先抄硬件印章，硬件也没前进时按 submitted 兜底。
+        if (!repairStamp(self, 0)) { return; }
+        slot.lastCompleted = __atomic_load_n(reinterpret_cast<const UInt32*>(base + 0x84), __ATOMIC_ACQUIRE);
         slot.lastAdvanceNs = nowNs;
         const auto stalled = __atomic_fetch_add(&slot.stalls, 1U, __ATOMIC_RELAXED) + 1;
         const auto total   = __atomic_fetch_add(&stallWatchRepairs, 1U, __ATOMIC_RELAXED) + 1;
         NRed::singleton().setProp32("NRedVCNStallWatchRepairs", total);
         if (total <= 8 || (total & 0x3FU) == 0) {
             SYSLOG("VCN", "stall watchdog: completed 0x%X -> 0x%X (lag %u) repairs %u this channel %u", completed,
-                   submitted, submitted - completed, total, stalled);
+                   slot.lastCompleted, slot.lastCompleted - completed, total, stalled);
         }
     }
 
@@ -535,11 +579,12 @@ namespace
         // 拿不到原生入口时保持历史行为（按成功放行），此时没有任何判据可用。
         if (!original) { return 1; }
         const auto result = original(self, stamp);
-        // 原生语义：非 0 = 印章已回收（成功），0 = 等不到（由调用方决定是否复位通道）。
-        if (result != 0) { return result; }
+        // 判据看状态不看返回值：原生失败返回 IOReturn 错误码而非 0，按返回值判断会永远放行。
+        if (!stampStalled(self, stamp)) { return result; }
         if (stampObserver) { noteStampTimeout("X5000", self, stamp); }
-        // 只有在原生已经放弃等待之后才尝试救援，且救援自身会把印章推到 submitted。
-        if (rescueLaggingStamp(self, stamp)) { return 1; }
+        // 补齐成功就再问原生一次，拿它自己的成功返回值；补齐没用就原样交回错误码，
+        // 让驱动按老路复位通道（此时说明是环真挂了，不该由我们隐瞒）。
+        if (repairStamp(self, stamp) && !stampStalled(self, stamp)) { return original(self, stamp); }
         return result;
     }
 
@@ -549,8 +594,10 @@ namespace
         auto original = reinterpret_cast<Wait>(waitStampOriginal);
         if (!original) { return 0; }
         const auto result = original(self, stamp);
-        // 只统计 VCN2 引擎自己的通道；GFX/compute/SDMA 的超时与这里无关，不碰。
-        if (result == 0 && stampObserver && isVcnEngineChannel(self)) { noteStampTimeout("X6000", self, stamp); }
+        // 只处理 VCN2 引擎自己的通道；GFX/compute/SDMA 的超时与这里无关，不碰。
+        if (!stampStalled(self, stamp)) { return result; }
+        if (stampObserver) { noteStampTimeout("X6000", self, stamp); }
+        if (repairStamp(self, stamp) && !stampStalled(self, stamp)) { return original(self, stamp); }
         return result;
     }
 
@@ -598,6 +645,9 @@ namespace
         if (!isVcnChannel(self)) { return result; }
 
         // 丢弃已确认：+0x80 未推进且带跳过位。把时间戳推进到 submitted，让栅栏可回收。
+        // 注意：这里的策略与 repairStamp 相反——那个 CB 硬件根本没执行，没有"硬件真值"可抄，
+        // 所以只能把硬件印章与驱动记账一起推到 submitted；而且必须同时写 +0xC0，否则原生后续
+        // timestampUpdated 读到落后的硬件值会把 +0x84 拨回去，栅栏重新卡住。两处策略不同是有意的。
         auto* const completed = reinterpret_cast<volatile UInt32*>(static_cast<UInt8*>(self) + 0x84);
         auto* const stamp     = *reinterpret_cast<volatile UInt32* const*>(static_cast<UInt8*>(self) + 0xC0);
         const auto  submitted = before;
